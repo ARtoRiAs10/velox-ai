@@ -3,6 +3,8 @@ velox-ai
 src/*.o
 tests/*.o
 tests/unit_test
+bench/loadgen
+velox-ai-linux-*
 tests/*.log
 tests/*.body
 tests/*.headers

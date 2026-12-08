@@ -1,14 +1,22 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-VeloxAI-Commercial
+// Copyright (c) 2026 Velox-AI Contributors. See LICENSE and COMMERCIAL_LICENSE.md.
 #define _DEFAULT_SOURCE
 
 #include "worker.h"
 #include "http_parser.h"
 #include "ring.h"
 #include "metrics.h"
+#include "budget.h"
+#include "guardrail.h"
+#include "exporter.h"
+#include "ui_assets.h"
+#include "tls.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netdb.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -26,10 +34,12 @@
 #define RESP_BUF_MAX    16384
 #define UP_HEAD_MAX     4096
 #define CONNECT_TIMEOUT_NS (5ULL * 1000000000ULL)
+#define USAGE_TAIL_MAX     4096
 
 enum conn_state {
     ST_READ_REQ = 0,
     ST_CONNECT,
+    ST_TLS_HANDSHAKE,
     ST_SEND_REQ,
     ST_READ_RESP,
     ST_DONE_SEND,
@@ -47,6 +57,7 @@ struct epoll_tag {
 struct conn_ctx {
     int      cfd;
     int      ufd;
+    velox_conn_t up;
     uint64_t id;
     uint64_t gen;
     int      state;
@@ -64,9 +75,14 @@ struct conn_ctx {
     size_t   req_body_len;
     int      req_body_overflow;
     char     api_key[KEY_LEN];
+    char     budget_key[KEY_LEN];
+    char     req_model[MODEL_NAME_LEN];
+    char     usage_tail[USAGE_TAIL_MAX];
+    size_t   usage_len;
 
     int      is_get;
     int      is_metrics;
+    int      is_sse;
 
     /* upstream selection */
     int      up_idx;
@@ -193,6 +209,13 @@ static int json_stream_true(const char *body, size_t len) {
     return 0;
 }
 
+static int path_matches(const http_parser_t *p, const char *path) {
+    size_t n = strlen(path);
+    if (p->path_len < n) return 0;
+    if (memcmp(p->path, path, n) != 0) return 0;
+    return (p->path_len == n || p->path[n] == '?');
+}
+
 static int is_cacheable(const struct conn_ctx *c) {
     if (c->is_get || c->req_body_len == 0 || c->req_body_overflow) return 0;
     if (json_stream_true(c->req_body, c->req_body_len)) return 0;
@@ -221,7 +244,18 @@ static int flush_client(struct conn_ctx *c) {
 
 static int flush_upstream(struct conn_ctx *c) {
     if (c->ufd < 0) return -1;
-    return flush_fd(c->ufd, &c->uout);
+    for (;;) {
+        size_t avail = 0;
+        const uint8_t *ptr = ring_read_ptr(&c->uout, &avail);
+        if (avail == 0) return 1;
+        ssize_t w = velox_conn_write(&c->up, ptr, avail);
+        if (w < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+            return -1;
+        }
+        if (w == 0) return 0;
+        ring_consume(&c->uout, (size_t)w);
+    }
 }
 
 static void cache_append(struct conn_ctx *c, const char *data, size_t len) {
@@ -259,6 +293,7 @@ static int send_simple(struct conn_ctx *c, int code, const char *ctype,
     switch (code) {
     case 200: reason = "OK"; break;
     case 400: reason = "Bad Request"; break;
+    case 402: reason = "Payment Required"; break;
     case 404: reason = "Not Found"; break;
     case 405: reason = "Method Not Allowed"; break;
     case 429: reason = "Too Many Requests"; break;
@@ -298,6 +333,70 @@ static int serve_429(struct conn_ctx *c, uint64_t retry_after_ns) {
     metrics_inc_req_429();
     if (send_simple(c, 429, "application/json", body, sizeof(body) - 1,
                     extra) != 0) return -1;
+    c->state = ST_DONE_SEND;
+    return 0;
+}
+
+static int serve_402(struct conn_ctx *c) {
+    static const char body[] =
+        "{\"error\": {\"type\": \"budget_exceeded\", "
+        "\"code\": \"daily_cap_reached\"}}";
+    if (send_simple(c, 402, "application/json", body, sizeof(body) - 1,
+                    NULL) != 0) return -1;
+    metrics_inc_req_err();
+    c->state = ST_DONE_SEND;
+    return 0;
+}
+
+static int serve_guardrail_block(struct conn_ctx *c, const char *rule) {
+    char body[GUARDRAIL_RULE_LEN + 96];
+    int n = snprintf(body, sizeof(body),
+                     "{\"error\": {\"type\": \"guardrail_blocked\", "
+                     "\"rule\": \"%s\"}}", rule ? rule : "unknown");
+    if (n < 0 || (size_t)n >= sizeof(body)) return -1;
+    if (send_simple(c, 400, "application/json", body, (size_t)n, NULL) != 0) {
+        return -1;
+    }
+    metrics_inc_req_err();
+    c->state = ST_DONE_SEND;
+    return 0;
+}
+
+static void usage_capture(struct conn_ctx *c, const char *data, size_t len) {
+    if (len == 0) return;
+    if (len >= sizeof(c->usage_tail)) {
+        memcpy(c->usage_tail, data + len - sizeof(c->usage_tail),
+               sizeof(c->usage_tail));
+        c->usage_len = sizeof(c->usage_tail);
+        return;
+    }
+    if (c->usage_len + len > sizeof(c->usage_tail)) {
+        size_t drop = c->usage_len + len - sizeof(c->usage_tail);
+        memmove(c->usage_tail, c->usage_tail + drop, c->usage_len - drop);
+        c->usage_len -= drop;
+    }
+    memcpy(c->usage_tail + c->usage_len, data, len);
+    c->usage_len += len;
+}
+
+static int serve_dashboard(struct conn_ctx *c) {
+    size_t total = 0;
+    for (size_t i = 0; i < VELOX_DASHBOARD_PART_COUNT; i++) {
+        total += strlen(VELOX_DASHBOARD_PARTS[i]);
+    }
+    char head[256];
+    int n = snprintf(head, sizeof(head),
+                     "HTTP/1.1 200 OK\r\n"
+                     "Content-Type: text/html; charset=utf-8\r\n"
+                     "Content-Length: %zu\r\n"
+                     "Connection: close\r\n\r\n", total);
+    if (n < 0 || (size_t)n >= sizeof(head)) return -1;
+    if (send_bytes(c, head, (size_t)n) < 0) return -1;
+    for (size_t i = 0; i < VELOX_DASHBOARD_PART_COUNT; i++) {
+        const char *part = VELOX_DASHBOARD_PARTS[i];
+        if (send_bytes(c, part, strlen(part)) < 0) return -1;
+    }
+    metrics_inc_req_ok();
     c->state = ST_DONE_SEND;
     return 0;
 }
@@ -346,34 +445,71 @@ static int pick_next_upstream(upstream_pool_t *pool, uint32_t tried,
 
 static int close_upstream(struct conn_ctx *c, int epoll_fd) {
     if (c->ufd >= 0) {
-        epoll_ctl(epoll_fd, EPOLL_CTL_DEL, c->ufd, NULL);
-        close(c->ufd);
+        int fd = c->ufd;
+        epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+        velox_conn_cleanup(&c->up);
+        close(fd);
         c->ufd = -1;
         return 1;
     }
     return 0;
 }
 
+static void build_upstream_path(const upstream_cfg_t *up,
+                                const http_parser_t *reqp,
+                                char *out, size_t out_len) {
+    const char *client = (reqp->path_len > 0) ? reqp->path
+                                               : "/v1/chat/completions";
+    if (up->path_prefix[0] == '\0') {
+        snprintf(out, out_len, "%s", client);
+        return;
+    }
+    const char *suffix = client;
+    if (strncmp(suffix, "/v1/", 4) == 0) {
+        suffix += 3; /* "/v1/chat..." -> "/chat..." */
+    } else if (strcmp(suffix, "/v1") == 0) {
+        suffix = "";
+    }
+    snprintf(out, out_len, "%s%s", up->path_prefix, suffix);
+}
+
 static int build_upstream_request(struct conn_ctx *c, upstream_pool_t *pool) {
     const upstream_cfg_t *up = &pool->items[c->up_idx].cfg;
-    char req[REQ_BODY_MAX + 1024];
-    const char *path = (c->reqp->path_len > 0) ? c->reqp->path
-                                               : "/v1/chat/completions";
+    char req[REQ_BODY_MAX + 2048];
+    char path[1280];
+    build_upstream_path(up, c->reqp, path, sizeof(path));
+
+    char host_header[320];
+    if ((up->use_ssl && up->port == 443) ||
+        (!up->use_ssl && up->port == 80)) {
+        snprintf(host_header, sizeof(host_header), "%s", up->host);
+    } else {
+        snprintf(host_header, sizeof(host_header), "%s:%u",
+                 up->host, (unsigned)up->port);
+    }
+
     int n = snprintf(req, sizeof(req),
                      "POST %s HTTP/1.1\r\n"
-                     "Host: %s:%u\r\n"
+                     "Host: %s\r\n"
                      "Content-Type: application/json\r\n"
                      "Content-Length: %zu\r\n"
                      "Connection: close\r\n",
-                     path, up->host, (unsigned)up->port, c->req_body_len);
+                     path, host_header, c->req_body_len);
     if (n < 0 || (size_t)n >= sizeof(req)) return -1;
     size_t len = (size_t)n;
-    if (c->api_key[0] != '\0') {
+
+    if (up->auth_header[0] != '\0') {
+        int k = snprintf(req + len, sizeof(req) - len,
+                         "Authorization: %s\r\n", up->auth_header);
+        if (k < 0 || len + (size_t)k >= sizeof(req)) return -1;
+        len += (size_t)k;
+    } else if (c->api_key[0] != '\0') {
         int k = snprintf(req + len, sizeof(req) - len,
                          "Authorization: Bearer %s\r\n", c->api_key);
         if (k < 0 || len + (size_t)k >= sizeof(req)) return -1;
         len += (size_t)k;
     }
+
     if (len + 2 >= sizeof(req)) return -1;
     req[len++] = '\r';
     req[len++] = '\n';
@@ -459,78 +595,55 @@ static void upstream_failed(struct conn_ctx *c, upstream_pool_t *pool,
 }
 
 static void begin_connect(struct conn_ctx *c, upstream_pool_t *pool,
-                          int epoll_fd) {
-    uint64_t now = velox_now_ns();
-    for (;;) {
-        int idx = pick_next_upstream(pool, c->tried_mask, now);
-        if (idx < 0) {
-            send_503(c);
-            return;
-        }
-        c->tried_mask |= (uint32_t)(1u << idx);
-        c->up_idx = idx;
-        const upstream_cfg_t *up = &pool->items[idx].cfg;
+                          int epoll_fd);
 
-        int fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) {
-            upstream_record_fail(pool, (size_t)idx, now);
-            continue;
-        }
-        if (set_nonblock(fd) != 0) {
-            close(fd);
-            upstream_record_fail(pool, (size_t)idx, now);
-            continue;
-        }
-        struct sockaddr_in addr;
-        memset(&addr, 0, sizeof(addr));
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(up->port);
-        if (inet_pton(AF_INET, up->host, &addr.sin_addr) <= 0) {
-            close(fd);
-            upstream_record_fail(pool, (size_t)idx, now);
-            continue;
-        }
-        int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
-        if (rc == 0) {
-            c->ufd = fd;
-            c->state = ST_SEND_REQ;
-            if (build_upstream_request(c, pool) != 0) {
-                upstream_failed(c, pool, epoll_fd, 1);
-                return;
-            }
-            int fr = flush_upstream(c);
-            if (fr < 0) {
-                upstream_failed(c, pool, epoll_fd, 1);
-                return;
-            }
-            if (fr == 1 && ring_empty(&c->uout)) {
-                c->state = ST_READ_RESP;
-                process_upstream(c, pool, epoll_fd);
-            }
-            return;
-        }
-        if (errno == EINPROGRESS) {
-            c->ufd = fd;
-            c->state = ST_CONNECT;
-            c->connect_start = now;
-            return;
-        }
-        close(fd);
-        upstream_record_fail(pool, (size_t)idx, now);
+static int connect_upstream(const upstream_cfg_t *up) {
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    char portbuf[16];
+    snprintf(portbuf, sizeof(portbuf), "%u", (unsigned)up->port);
+    if (getaddrinfo(up->host, portbuf, &hints, &res) != 0) {
+        return -1;
     }
+    int fd = -1;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        int candidate = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (candidate < 0) continue;
+        if (set_nonblock(candidate) != 0) {
+            close(candidate);
+            continue;
+        }
+        int rc = connect(candidate, ai->ai_addr, ai->ai_addrlen);
+        if (rc == 0 || errno == EINPROGRESS) {
+            fd = candidate;
+            break;
+        }
+        close(candidate);
+    }
+    freeaddrinfo(res);
+    return fd;
 }
 
-static void finish_connect(struct conn_ctx *c, upstream_pool_t *pool,
-                           int epoll_fd) {
-    int err = 0;
-    socklen_t elen = sizeof(err);
-    if (getsockopt(c->ufd, SOL_SOCKET, SO_ERROR, &err, &elen) < 0) {
-        err = errno;
-    }
-    if (err != 0) {
+static void after_connect(struct conn_ctx *c, upstream_pool_t *pool,
+                          int epoll_fd) {
+    const upstream_cfg_t *up = &pool->items[c->up_idx].cfg;
+    if (velox_conn_init(&c->up, c->ufd, up->use_ssl, up->host) != 0) {
         upstream_failed(c, pool, epoll_fd, 1);
         begin_connect(c, pool, epoll_fd);
         return;
+    }
+    if (up->use_ssl) {
+        c->state = ST_TLS_HANDSHAKE;
+        int hs = velox_conn_handshake(&c->up);
+        if (hs < 0) {
+            upstream_failed(c, pool, epoll_fd, 1);
+            begin_connect(c, pool, epoll_fd);
+            return;
+        }
+        if (hs == 0) return;
     }
     c->state = ST_SEND_REQ;
     if (build_upstream_request(c, pool) != 0) {
@@ -548,6 +661,47 @@ static void finish_connect(struct conn_ctx *c, upstream_pool_t *pool,
         c->state = ST_READ_RESP;
         process_upstream(c, pool, epoll_fd);
     }
+}
+
+static void begin_connect(struct conn_ctx *c, upstream_pool_t *pool,
+                          int epoll_fd) {
+    (void)epoll_fd;
+    uint64_t now = velox_now_ns();
+    for (;;) {
+        int idx = pick_next_upstream(pool, c->tried_mask, now);
+        if (idx < 0) {
+            send_503(c);
+            return;
+        }
+        c->tried_mask |= (uint32_t)(1u << idx);
+        c->up_idx = idx;
+        const upstream_cfg_t *up = &pool->items[idx].cfg;
+
+        int fd = connect_upstream(up);
+        if (fd < 0) {
+            upstream_record_fail(pool, (size_t)idx, now);
+            continue;
+        }
+        c->ufd = fd;
+        c->state = ST_CONNECT;
+        c->connect_start = now;
+        return;
+    }
+}
+
+static void finish_connect(struct conn_ctx *c, upstream_pool_t *pool,
+                           int epoll_fd) {
+    int err = 0;
+    socklen_t elen = sizeof(err);
+    if (getsockopt(c->ufd, SOL_SOCKET, SO_ERROR, &err, &elen) < 0) {
+        err = errno;
+    }
+    if (err != 0) {
+        upstream_failed(c, pool, epoll_fd, 1);
+        begin_connect(c, pool, epoll_fd);
+        return;
+    }
+    after_connect(c, pool, epoll_fd);
 }
 
 /* Handle a block of bytes received from the upstream. The caller guarantees
@@ -595,6 +749,7 @@ static void handle_upstream_bytes(struct conn_ctx *c, const char *data,
                 return;
             }
             cache_append(c, c->up_head + head_len, buffered);
+            usage_capture(c, c->up_head + head_len, buffered);
             metrics_add_sse_bytes((uint64_t)buffered);
         }
         /* Bytes from this read that did not fit into up_head. */
@@ -605,6 +760,7 @@ static void handle_upstream_bytes(struct conn_ctx *c, const char *data,
                 return;
             }
             cache_append(c, data + take, body_len);
+            usage_capture(c, data + take, body_len);
             metrics_add_sse_bytes((uint64_t)body_len);
         }
         return;
@@ -615,11 +771,21 @@ static void handle_upstream_bytes(struct conn_ctx *c, const char *data,
         return;
     }
     cache_append(c, data, len);
+    usage_capture(c, data, len);
     metrics_add_sse_bytes((uint64_t)len);
 }
 
 static void finish_response(struct conn_ctx *c, cache_t *cache,
                             upstream_pool_t *pool, int epoll_fd) {
+    if (c->usage_len > 0) {
+        uint64_t prompt = 0;
+        uint64_t completion = 0;
+        if (budget_extract_usage(c->usage_tail, c->usage_len,
+                                 &prompt, &completion)) {
+            budget_add_usage(&g_budget, c->budget_key, c->req_model,
+                             prompt, completion);
+        }
+    }
     if (c->cacheable && c->cache_buf != NULL && !c->cache_overflow &&
         c->up_status == HTTP_OK && !c->resp_chunked && c->head_sent &&
         c->cache_len > 0) {
@@ -648,7 +814,7 @@ static void process_upstream(struct conn_ctx *c, upstream_pool_t *pool,
         }
         size_t cap = space - UP_HEAD_MAX;
         if (cap > sizeof(tmp)) cap = sizeof(tmp);
-        ssize_t r = read(c->ufd, tmp, cap);
+        ssize_t r = velox_conn_read(&c->up, tmp, cap);
         if (r < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) return;
             if (!c->head_sent) {
@@ -736,6 +902,13 @@ static void start_request(struct conn_ctx *c, ratelimit_t *rl, cache_t *cache,
             if (w < 0) break;
             n += (size_t)w;
         }
+        if (n < sizeof(buf)) {
+            n += budget_render_metrics(&g_budget, buf + n, sizeof(buf) - n);
+        }
+        if (n < sizeof(buf)) {
+            n += guardrail_render_metrics(&g_guardrail, buf + n,
+                                          sizeof(buf) - n);
+        }
         if (n >= sizeof(buf)) n = sizeof(buf) - 1;
         if (send_simple(c, 200, "text/plain; version=0.0.4", buf, n, NULL) != 0) {
             c->state = ST_DONE;
@@ -747,6 +920,21 @@ static void start_request(struct conn_ctx *c, ratelimit_t *rl, cache_t *cache,
     }
 
     if (c->is_get) {
+        if (path_matches(c->reqp, "/dashboard")) {
+            if (serve_dashboard(c) != 0) c->state = ST_DONE;
+            return;
+        }
+        if (path_matches(c->reqp, "/api/stats")) {
+            char stats[8192];
+            size_t sn = exporter_render_stats(stats, sizeof(stats), pool);
+            if (send_simple(c, 200, "application/json", stats, sn, NULL) != 0) {
+                c->state = ST_DONE;
+                return;
+            }
+            metrics_inc_req_ok();
+            c->state = ST_DONE_SEND;
+            return;
+        }
         static const char body[] = "{\"error\":\"not found\"}";
         send_simple(c, 404, "application/json", body, sizeof(body) - 1, NULL);
         metrics_inc_req_err();
@@ -780,6 +968,32 @@ static void start_request(struct conn_ctx *c, ratelimit_t *rl, cache_t *cache,
             if (serve_429(c, retry) != 0) c->state = ST_DONE;
             return;
         }
+    }
+
+    strncpy(c->budget_key, key, KEY_LEN - 1);
+    c->budget_key[KEY_LEN - 1] = '\0';
+    if (!budget_check(&g_budget, c->budget_key)) {
+        if (serve_402(c) != 0) c->state = ST_DONE;
+        return;
+    }
+
+    if (c->req_body_len > 0 && !c->req_body_overflow) {
+        guardrail_result_t gr;
+        if (guardrail_evaluate(&g_guardrail, c->req_body, c->req_body_len,
+                               &gr)) {
+            if (serve_guardrail_block(c, gr.rule) != 0) c->state = ST_DONE;
+            return;
+        }
+        if (!budget_extract_model(c->req_body, c->req_body_len, c->req_model,
+                                  sizeof(c->req_model))) {
+            c->req_model[0] = '\0';
+        }
+    }
+
+    if (c->req_body_len > 0 && !c->req_body_overflow &&
+        json_stream_true(c->req_body, c->req_body_len)) {
+        c->is_sse = 1;
+        metrics_inc_sse_active();
     }
 
     c->cacheable = is_cacheable(c);
@@ -824,9 +1038,30 @@ static void sync_interests(int epoll_fd, struct conn_ctx *c) {
     }
     if (c->ufd >= 0) {
         uint32_t ev = EPOLLET;
-        if (c->state == ST_CONNECT || c->state == ST_SEND_REQ) ev |= EPOLLOUT;
-        if (c->state == ST_SEND_REQ || c->state == ST_READ_RESP) ev |= EPOLLIN;
+        if (c->state == ST_CONNECT || c->state == ST_SEND_REQ) {
+            ev |= EPOLLOUT;
+        }
+        if (c->state == ST_TLS_HANDSHAKE) {
+            if (!velox_conn_want_read(&c->up) &&
+                !velox_conn_want_write(&c->up)) {
+                ev |= EPOLLIN | EPOLLOUT;
+            } else {
+                if (velox_conn_want_read(&c->up)) ev |= EPOLLIN;
+                if (velox_conn_want_write(&c->up)) ev |= EPOLLOUT;
+            }
+        }
+        if (c->state == ST_SEND_REQ || c->state == ST_READ_RESP) {
+            ev |= EPOLLIN;
+        }
         if (!ring_empty(&c->uout)) ev |= EPOLLOUT;
+        if (c->state == ST_READ_RESP &&
+            velox_conn_want_write(&c->up)) {
+            ev |= EPOLLOUT;
+        }
+        if (c->state == ST_SEND_REQ &&
+            velox_conn_want_read(&c->up)) {
+            ev |= EPOLLIN;
+        }
         c->tag_u.c = c;
         c->tag_u.gen = c->gen;
         c->tag_u.is_upstream = 1;
@@ -881,6 +1116,21 @@ static void handle_upstream_event(struct conn_ctx *c, uint32_t evs,
         }
         return;
     }
+    if (c->state == ST_TLS_HANDSHAKE) {
+        int hs = velox_conn_handshake(&c->up);
+        if (hs < 0) {
+            upstream_failed(c, pool, epoll_fd, 1);
+            begin_connect(c, pool, epoll_fd);
+            return;
+        }
+        if (hs == 0) return;
+        c->state = ST_SEND_REQ;
+        if (build_upstream_request(c, pool) != 0) {
+            upstream_failed(c, pool, epoll_fd, 1);
+            begin_connect(c, pool, epoll_fd);
+            return;
+        }
+    }
     if (c->state == ST_SEND_REQ) {
         int fr = flush_upstream(c);
         if (fr < 0) {
@@ -895,14 +1145,22 @@ static void handle_upstream_event(struct conn_ctx *c, uint32_t evs,
         return;
     }
     if (c->state == ST_READ_RESP) {
-        if (evs & (EPOLLIN | EPOLLHUP | EPOLLERR)) {
+        if (evs & (EPOLLIN | EPOLLOUT | EPOLLHUP | EPOLLERR)) {
             process_upstream(c, pool, epoll_fd);
         }
     }
 }
 
 static void conn_free(struct conn_ctx *c) {
-    if (c->ufd >= 0) { close(c->ufd); c->ufd = -1; }
+    if (c->is_sse) {
+        metrics_dec_sse_active();
+        c->is_sse = 0;
+    }
+    if (c->ufd >= 0) {
+        velox_conn_cleanup(&c->up);
+        close(c->ufd);
+        c->ufd = -1;
+    }
     if (c->cfd >= 0) { close(c->cfd); c->cfd = -1; }
     if (c->reqp != NULL) {
         free(c->reqp);
@@ -919,6 +1177,7 @@ static int conn_init(struct conn_ctx *c, int cfd, uint64_t id) {
     memset(c, 0, sizeof(*c));
     c->cfd = cfd;
     c->ufd = -1;
+    c->up.fd = -1;
     c->id = id;
     c->state = ST_READ_REQ;
     c->gen = atomic_fetch_add(&g_conn_gen, 1) + 1;
@@ -953,7 +1212,7 @@ static void sweep_connect_timeouts(int epoll_fd, struct conn_ctx *conns,
     for (int k = 0; k < MAX_CONNS; k++) {
         if (!live[k]) continue;
         struct conn_ctx *c = &conns[k];
-        if (c->state != ST_CONNECT) continue;
+        if (c->state != ST_CONNECT && c->state != ST_TLS_HANDSHAKE) continue;
         if (now - c->connect_start <= CONNECT_TIMEOUT_NS) continue;
         upstream_failed(c, pool, epoll_fd, 1);
         begin_connect(c, pool, epoll_fd);
@@ -1087,6 +1346,10 @@ int worker_run(uint16_t listen_port, ratelimit_t *rl, cache_t *cache,
                 handle_upstream_event(c, evs, pool, epoll_fd);
             } else {
                 handle_client_event(c, evs, rl, cache, pool, epoll_fd);
+            }
+
+            if (c->state == ST_DONE_SEND && ring_empty(&c->cout)) {
+                c->state = ST_DONE;
             }
 
             if (c->state == ST_DONE) {

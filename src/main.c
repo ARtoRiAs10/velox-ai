@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-VeloxAI-Commercial
+// Copyright (c) 2026 Velox-AI Contributors. See LICENSE and COMMERCIAL_LICENSE.md.
 #include "config.h"
 #include "ratelimit.h"
 #include "cache.h"
@@ -5,6 +7,9 @@
 #include "worker.h"
 #include "slab.h"
 #include "metrics.h"
+#include "budget.h"
+#include "guardrail.h"
+#include "tls.h"
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,7 +38,18 @@ static void reload_config(void) {
         return;
     }
     config_apply(&new_cfg);
+    if (velox_tls_init(new_cfg.tls_insecure_skip_verify) != 0) {
+        fprintf(stderr, "reload: TLS context reinit failed\n");
+    }
     ratelimit_reload(g_rl, &new_cfg);
+    budget_cleanup(&g_budget);
+    if (budget_init(&g_budget, &new_cfg) != 0) {
+        fprintf(stderr, "reload: budget reinit failed\n");
+    }
+    guardrail_cleanup(&g_guardrail);
+    if (guardrail_init(&g_guardrail, &new_cfg) != 0) {
+        fprintf(stderr, "reload: guardrail reinit failed\n");
+    }
     upstream_pool_init(g_pool, &new_cfg);
     if (new_cfg.cache_size != g_cfg->cache_size) {
         size_t old_size = g_cfg->cache_size;
@@ -59,6 +75,11 @@ int main(int argc, char **argv) {
         return 1;
     }
     config_apply(&cfg);
+    metrics_init();
+    if (velox_tls_init(cfg.tls_insecure_skip_verify) != 0) {
+        fprintf(stderr, "failed to initialize TLS client context\n");
+        return 1;
+    }
 
     ratelimit_t rl;
     if (ratelimit_init(&rl, &cfg) != 0) {
@@ -75,6 +96,15 @@ int main(int argc, char **argv) {
     upstream_pool_t pool;
     if (upstream_pool_init(&pool, &cfg) != 0) {
         fprintf(stderr, "failed to init upstream pool\n");
+        return 1;
+    }
+
+    if (budget_init(&g_budget, &cfg) != 0) {
+        fprintf(stderr, "failed to init budget table\n");
+        return 1;
+    }
+    if (guardrail_init(&g_guardrail, &cfg) != 0) {
+        fprintf(stderr, "failed to init guardrail\n");
         return 1;
     }
 
@@ -110,7 +140,10 @@ int main(int argc, char **argv) {
         if (!g_running) break;
     }
 
+    guardrail_cleanup(&g_guardrail);
+    budget_cleanup(&g_budget);
     conn_slab_cleanup(&slab);
     cache_cleanup(&cache);
+    velox_tls_shutdown();
     return 0;
 }

@@ -1,8 +1,22 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-VeloxAI-Commercial
+// Copyright (c) 2026 Velox-AI Contributors. See LICENSE and COMMERCIAL_LICENSE.md.
 #include "metrics.h"
 #include <stdio.h>
 #include <string.h>
 
 metrics_t g_metrics;
+static uint64_t g_start_ns = 0;
+
+void metrics_init(void) {
+    g_start_ns = velox_now_ns();
+}
+
+double metrics_uptime_sec(void) {
+    if (g_start_ns == 0) return 0.0;
+    uint64_t now = velox_now_ns();
+    if (now < g_start_ns) return 0.0;
+    return (double)(now - g_start_ns) / 1000000000.0;
+}
 
 void metrics_inc_req_total(void) {
     atomic_fetch_add(&g_metrics.req_total, 1);
@@ -36,6 +50,14 @@ void metrics_dec_active(void) {
         atomic_fetch_sub(&g_metrics.active_conns, 1);
     }
 }
+void metrics_inc_sse_active(void) {
+    atomic_fetch_add(&g_metrics.active_sse, 1);
+}
+void metrics_dec_sse_active(void) {
+    if (atomic_load(&g_metrics.active_sse) > 0) {
+        atomic_fetch_sub(&g_metrics.active_sse, 1);
+    }
+}
 
 size_t metrics_render(char *buf, size_t buf_len) {
     size_t n = 0;
@@ -48,6 +70,7 @@ size_t metrics_render(char *buf, size_t buf_len) {
     uint64_t fc = atomic_load(&g_metrics.fallback_count);
     uint64_t sb = atomic_load(&g_metrics.sse_bytes);
     uint64_t ac = atomic_load(&g_metrics.active_conns);
+    uint64_t as = atomic_load(&g_metrics.active_sse);
 
     n += snprintf(buf + n, buf_len > n ? buf_len - n : 0,
                   "# HELP velox_requests_total Total HTTP requests\n"
@@ -99,5 +122,10 @@ size_t metrics_render(char *buf, size_t buf_len) {
                   "# TYPE velox_active_connections gauge\n"
                   "velox_active_connections %llu\n\n",
                   (unsigned long long)ac);
+    n += snprintf(buf + n, buf_len > n ? buf_len - n : 0,
+                  "# HELP velox_active_sse_streams Active SSE streams\n"
+                  "# TYPE velox_active_sse_streams gauge\n"
+                  "velox_active_sse_streams %llu\n\n",
+                  (unsigned long long)as);
     return n;
 }

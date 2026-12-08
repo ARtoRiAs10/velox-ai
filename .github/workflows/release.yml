@@ -1,0 +1,80 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-static:
+    name: static musl linux-${{ matrix.arch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            platform: amd64
+          - arch: arm64
+            platform: arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+
+      - name: Build static binary in Alpine/musl
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          TARGET_PLATFORM: linux/${{ matrix.platform }}
+        run: |
+          mkdir -p dist
+          docker run --rm --platform "$TARGET_PLATFORM" \
+            -e TARGET_ARCH \
+            -v "$PWD:/work" -w /work alpine:3.20 sh -c '
+              set -eu
+              apk add --no-cache build-base openssl-dev openssl-libs-static python3
+              make clean
+              make static CC=gcc USE_TLS=1 ARCH="$TARGET_ARCH" LDFLAGS="-static"
+              BIN="velox-ai-linux-$TARGET_ARCH"
+              if ldd "$BIN" 2>&1 | grep -qiE "not a dynamic executable|not a valid dynamic program"; then
+                echo "static binary verified: $BIN"
+              else
+                echo "binary is not static"
+                ldd "$BIN" || true
+                exit 1
+              fi
+              mkdir -p dist
+              cp "$BIN" "dist/$BIN"
+            '
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: velox-${{ matrix.arch }}
+          path: dist/velox-ai-linux-${{ matrix.arch }}
+
+  publish:
+    name: publish GitHub release
+    needs: build-static
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum velox-ai-linux-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/velox-ai-linux-*
+            dist/SHA256SUMS.txt

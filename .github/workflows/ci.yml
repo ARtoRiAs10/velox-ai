@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-test:
+    name: ${{ matrix.cc }} / tls=${{ matrix.tls }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+        tls: [0, 1]
+    env:
+      CC: ${{ matrix.cc }}
+      USE_TLS: ${{ matrix.tls }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang clang-tidy libssl-dev python3 curl openssl
+
+      - name: Build and run sanitizer + integration suite
+        run: |
+          make clean
+          make CC="$CC" USE_TLS="$USE_TLS"
+          make test CC="$CC" USE_TLS="$USE_TLS"
+          if [ "$USE_TLS" = "1" ]; then
+            make test-tls CC="$CC" USE_TLS=1
+          fi
+
+  clang-tidy:
+    name: clang-tidy static analysis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang-tidy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang clang-tidy libssl-dev
+
+      - name: Static analysis
+        run: |
+          make clean
+          make CC=clang
+          clang-tidy src/*.c -- -Iinclude -std=c11 -D_POSIX_C_SOURCE=200809L
