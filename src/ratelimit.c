@@ -31,8 +31,8 @@ int ratelimit_init(ratelimit_t *rl, const gateway_cfg_t *cfg) {
         e->bucket.last_refill = velox_now_ns();
         atomic_store(&e->bucket.tokens, e->bucket.tokens);
         atomic_store(&e->bucket.last_refill, e->bucket.last_refill);
-        e->hits = 0;
-        e->rejects = 0;
+        atomic_init(&e->hits, 0);
+        atomic_init(&e->rejects, 0);
     }
     return 0;
 }

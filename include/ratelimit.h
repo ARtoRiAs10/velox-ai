@@ -17,8 +17,8 @@ typedef struct {
 typedef struct {
     char            key[KEY_LEN];
     token_bucket_t  bucket;
-    uint64_t        hits;       /* requests allowed */
-    uint64_t        rejects;    /* requests rejected (429) */
+    _Atomic uint64_t hits;      /* requests allowed */
+    _Atomic uint64_t rejects;   /* requests rejected (429) */
 } ratelimit_entry_t;
 
 typedef struct {
