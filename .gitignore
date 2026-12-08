@@ -1,0 +1,22 @@
+# Build artifacts
+velox-ai
+src/*.o
+tests/*.o
+tests/unit_test
+tests/*.log
+tests/*.body
+tests/*.headers
+tests/*.conf
+tests/mock*.log
+tests/gateway*.log
+tests/build.log
+
+# Python
+__pycache__/
+*.pyc
+
+# OS
+.DS_Store
+
+# Local LLM engineering notes (not committed)
+ENGINEERING_NOTES.md

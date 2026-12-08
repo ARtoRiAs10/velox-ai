@@ -1,0 +1,36 @@
+#ifndef METRICS_H
+#define METRICS_H
+
+#include "velox.h"
+#include <stdatomic.h>
+
+typedef struct {
+    _Atomic uint64_t req_total;
+    _Atomic uint64_t req_ok;
+    _Atomic uint64_t req_err;
+    _Atomic uint64_t req_429;
+    _Atomic uint64_t cache_hits;
+    _Atomic uint64_t cache_lookups;
+    _Atomic uint64_t fallback_count;
+    _Atomic uint64_t sse_bytes;
+    _Atomic uint64_t active_conns;
+} metrics_t;
+
+/* Global metrics instance. */
+extern metrics_t g_metrics;
+
+void metrics_inc_req_total(void);
+void metrics_inc_req_ok(void);
+void metrics_inc_req_err(void);
+void metrics_inc_req_429(void);
+void metrics_inc_cache_hit(void);
+void metrics_inc_cache_lookup(void);
+void metrics_inc_fallback(void);
+void metrics_add_sse_bytes(uint64_t n);
+void metrics_inc_active(void);
+void metrics_dec_active(void);
+
+/* Render Prometheus text exposition into buf. Returns bytes written. */
+size_t metrics_render(char *buf, size_t buf_len);
+
+#endif /* METRICS_H */
