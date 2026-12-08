@@ -13,10 +13,11 @@ small C binary with `epoll`/`EPOLLET`, exact-match caching, 429/5xx failover,
 rate limits, atomic budget caps, an Aho-Corasick PII/secret guardrail, optional
 non-blocking TLS, Prometheus metrics, and an embedded live dashboard.
 
-![Velox-AI 30-second demo](docs/demo.gif)
+![Velox-AI demo: boot, SSE failover, guardrail, budget cap](docs/demo.gif)
 
-> Demo GIF placeholder. Record the real 30-second terminal demo with
-> `demo/run_demo.sh` using asciinema or vhs.
+> Offline terminal demo recorded from `demo/run_demo.sh` with VHS. No network,
+> real providers, or API keys required. Regenerate the GIF with
+> `make release && vhs docs/demo.tape`.
 
 ## Why Velox-AI
 
@@ -232,6 +233,12 @@ The offline demo shows startup latency/RSS, live SSE streaming with
 primary-`429` → fallback recovery, guardrail blocking of a leaked `sk-proj-`
 key, and a daily budget cap returning `402 Payment Required`.
 
+Regenerate the README GIF from the repository root (requires VHS and ffmpeg):
+
+```sh
+make release && vhs docs/demo.tape
+```
+
 ## License
 
 Velox-AI is **dual-licensed**:
@@ -257,6 +264,8 @@ Discussions thread.
 
 - [`docs/benchmarks.md`](docs/benchmarks.md) — exact benchmark environment and
   captured output
+- [`docs/demo.tape`](docs/demo.tape) — reproducible VHS recording of the
+  terminal demo
 - [`docs/show_hn.md`](docs/show_hn.md) — launch draft
 - [`examples/openrouter.conf`](examples/openrouter.conf) — production provider
   example

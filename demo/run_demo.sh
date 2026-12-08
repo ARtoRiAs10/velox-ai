@@ -53,6 +53,8 @@ wait_port() { # wait_port <port>
 banner() {
     printf '\n\033[1;36m===[ %s ]=================================================\033[0m\n' "$1"
 }
+PAUSE="${VELOX_DEMO_PAUSE:-0.35}"
+pause() { sleep "$PAUSE"; }
 step() { printf '\033[1;33m%s\033[0m\n' "$*"; }
 ok()   { printf '\033[1;32m%s\033[0m\n' "$*"; }
 dim()  { printf '\033[2m%s\033[0m\n' "$*"; }
@@ -120,6 +122,7 @@ rss_kb=$(while read -r k v _; do if [ "$k" = "VmRSS:" ]; then echo "$v"; break; 
 printf '  listening on :%s  |  boot: %d.%03d ms  |  RSS: %d KB\n' \
     "$GW_PORT" "$((boot_us / 1000))" "$((boot_us % 1000))" "$rss_kb"
 ok "  zero external services required for the data plane"
+pause
 
 # ------------------------------------------------------------------ moment 2
 banner "2/4  Live SSE + 429 primary -> fallback, 0 dropped tokens"
@@ -146,6 +149,7 @@ if grep -q 'Hello' "$TMP/sse.out" && grep -q 'world' "$TMP/sse.out" \
 else
     echo "  stream did not complete as expected" >&2
 fi
+pause
 
 # ------------------------------------------------------------------ moment 3
 banner "3/4  Aho-Corasick guardrail: leaked secret blocked"
@@ -158,6 +162,7 @@ printf '  HTTP %s  %s\n' "$HTTP" "$(cat "$TMP/guard.body")"
 if [ "$HTTP" = "400" ] && grep -q 'guardrail_blocked' "$TMP/guard.body"; then
     ok "  request rejected before upstream forwarding"
 fi
+pause
 
 # ------------------------------------------------------------------ moment 4
 banner "4/4  Atomic daily budget cap -> 402 Payment Required"
@@ -182,6 +187,7 @@ curl -s --max-time 8 "http://127.0.0.1:$BUDGET_PORT/metrics" \
 if [ "$HTTP2" = "402" ]; then
     ok "  daily cap enforced atomically; no upstream call was made"
 fi
+pause
 
 banner "Done"
 printf '  Dashboard: http://localhost:%s/dashboard   Metrics: /metrics\n' "$GW_PORT"
