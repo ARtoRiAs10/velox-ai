@@ -158,14 +158,18 @@ static:
 
 bench:
 	@$(MAKE) --no-print-directory release
-	@$(MAKE) --no-print-directory bench/loadgen
+	@$(MAKE) --no-print-directory bench/loadgen bench/mock_upstream
 	@bash bench/run_bench.sh
 
 bench/loadgen: bench/loadgen.c
 	$(CC) $(CFLAGS) -O2 -Iinclude -o $@ bench/loadgen.c -lpthread
 
+bench/mock_upstream: bench/mock_upstream.c
+	$(CC) $(CFLAGS) -O2 -o $@ bench/mock_upstream.c -lpthread
+
 clean:
 	rm -f $(OBJ) $(BIN) $(UNIT_BINS) $(HOSTILE_BIN) $(TSAN_BIN) $(FUZZ_BINS) \
-		bench/loadgen velox-ai-linux-* tests/*.log tests/*.out tests/*.sock \
+		bench/loadgen bench/mock_upstream velox-ai-linux-* \
+		tests/*.log tests/*.out tests/*.sock \
 		2>/dev/null
 	find src tests -name '*.o' -delete 2>/dev/null || true

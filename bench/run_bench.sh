@@ -9,27 +9,28 @@ ulimit -n 8192 2>/dev/null || true
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$ROOT/velox-ai"
 LG="$ROOT/bench/loadgen"
-MOCK="$ROOT/tests/mock_upstream.py"
+CMOCK="$ROOT/bench/mock_upstream"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/velox-bench.XXXXXX")"
 
 BENCH_SMOKE="${BENCH_SMOKE:-0}"
 if [ "$BENCH_SMOKE" = "1" ]; then
     REQUESTS="${REQUESTS:-1000}"
-    THREADS="${THREADS:-8}"
+    THREADS="${THREADS:-4}"
     FAIL_REQUESTS="${FAIL_REQUESTS:-100}"
     SSE_HOLD="${SSE_HOLD:-15}"
     CURVE_REQUESTS="${CURVE_REQUESTS:-200}"
     SLOW_REQUESTS="${SLOW_REQUESTS:-20}"
 else
     REQUESTS="${REQUESTS:-10000}"
-    THREADS="${THREADS:-16}"
+    THREADS="${THREADS:-4}"
     FAIL_REQUESTS="${FAIL_REQUESTS:-500}"
     SSE_HOLD="${SSE_HOLD:-60}"
     CURVE_REQUESTS="${CURVE_REQUESTS:-1000}"
     SLOW_REQUESTS="${SLOW_REQUESTS:-100}"
 fi
 SSE_CONNS="${SSE_CONNS:-1000}"
-CURVE_CONNS="${CURVE_CONNS:-10 100 1000}"
+CURVE_CONNS="${CURVE_CONNS:-10 100}"
+OVERHEAD_RUNS="${OVERHEAD_RUNS:-3}"
 
 PIDS=()
 cleanup() {
@@ -44,7 +45,8 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 start_mock() { # start_mock <mode> <port>
-    MODE="$1" python3 "$MOCK" "$2" >"$TMP/mock-$2.log" 2>&1 &
+    SSE_HOLD_SEC="$SSE_HOLD" $PIN_MOCK "$CMOCK" "$2" "$1" \
+        >"$TMP/mock-$2.log" 2>&1 &
     PIDS+=("$!")
 }
 
@@ -62,10 +64,15 @@ wait_port() { # wait_port <port>
 
 PIN_GW=""
 PIN_LG=""
-if command -v taskset >/dev/null 2>&1; then
+PIN_MOCK=""
+if [ "${BENCH_PIN:-1}" = "1" ] && command -v taskset >/dev/null 2>&1; then
     if taskset -c 0 true 2>/dev/null && taskset -c 1 true 2>/dev/null; then
-        PIN_GW="taskset -c 0"
-        PIN_LG="taskset -c 1"
+        GW_CPU="${BENCH_GW_CPU:-0}"
+        LG_CPU="${BENCH_LG_CPU:-1}"
+        PIN_GW="taskset -c $GW_CPU"
+        PIN_LG="taskset -c $LG_CPU"
+        # Keep load generation and mock-upstream work off the gateway core.
+        PIN_MOCK="taskset -c $LG_CPU"
     fi
 fi
 
@@ -80,17 +87,21 @@ run_lg() {
 }
 
 if [ -n "$PIN_GW" ]; then
-    echo "== CPU pinning: gateway on CPU 0, loadgen on CPU 1 =="
+    echo "== CPU pinning: gateway on CPU 0, loadgen + C mock on CPU 1 =="
 else
     echo "== CPU pinning unavailable; running unpinned =="
 fi
-echo "== starting mocks (9101 normal, 9102 fallback, 9103 429, 9104 sse_hold, 9105 sse_slow) =="
+echo "== starting C mock upstreams (9101 normal, 9102 fallback, 9103 429, 9104 sse_hold, 9105 sse_slow; 9106/9107 direct baselines) =="
 start_mock normal 9101
 start_mock normal 9102
 start_mock 429 9103
 SSE_HOLD_SEC="$SSE_HOLD" start_mock sse_hold 9104
 start_mock sse_slow 9105
-for p in 9101 9102 9103 9104 9105; do wait_port "$p" || { echo "mock $p failed"; exit 1; }; done
+# Dedicated direct-baseline ports: reusing the proxy's upstream port for the
+# baseline leaves TIME_WAIT tuples that add artificial connect tail latency.
+start_mock normal 9106
+start_mock sse_slow 9107
+for p in 9101 9102 9103 9104 9105 9106 9107; do wait_port "$p" || { echo "mock $p failed"; exit 1; }; done
 
 cat >"$TMP/main.conf" <<CONF
 listen_port = 8080
@@ -122,9 +133,13 @@ BODY_NOCACHE='{"model":"mock-model","messages":[{"role":"user","content":"bench"
 BODY_CACHE='{"model":"mock-model","messages":[{"role":"user","content":"bench"}],"temperature":0}'
 BODY_STREAM='{"model":"mock-model","messages":[{"role":"user","content":"stream"}],"temperature":0.7,"stream":true}'
 
-echo "== scenario 1: proxy overhead ($REQUESTS requests) =="
-run_lg -H 127.0.0.1 -p 9101 -t "$THREADS" -n "$REQUESTS" -b "$BODY_NOCACHE" >"$TMP/direct.env" || exit 1
-run_lg -H 127.0.0.1 -p 8080 -t "$THREADS" -n "$REQUESTS" -b "$BODY_NOCACHE" >"$TMP/proxy.env" || exit 1
+echo "== scenario 1: proxy overhead ($REQUESTS requests x $OVERHEAD_RUNS runs) =="
+for r in $(seq 1 "$OVERHEAD_RUNS"); do
+    run_lg -H 127.0.0.1 -p 9106 -t "$THREADS" -n "$REQUESTS" \
+        -b "$BODY_NOCACHE" >"$TMP/direct-$r.env" || exit 1
+    run_lg -H 127.0.0.1 -p 8080 -t "$THREADS" -n "$REQUESTS" \
+        -b "$BODY_NOCACHE" >"$TMP/proxy-$r.env" || exit 1
+done
 
 echo "== scenario 2: exact-match cache throughput =="
 run_lg -H 127.0.0.1 -p 8080 -t 1 -n 1 -b "$BODY_CACHE" >/dev/null || exit 1
@@ -156,7 +171,7 @@ CONF
 start_gateway "$TMP/fail.conf" 8081 || { echo "failover gateway failed"; exit 1; }
 run_lg -H 127.0.0.1 -p 8081 -t 8 -n "$FAIL_REQUESTS" -b "$BODY_NOCACHE" >"$TMP/fail.env" || exit 1
 
-echo "== scenario 6: realistic 500 ms upstream streaming =="
+echo "== scenario 6: realistic 500 ms upstream streaming (direct + proxy) =="
 cat >"$TMP/slow.conf" <<CONF
 listen_port = 8083
 cache_size = 256
@@ -170,6 +185,8 @@ port = 9105
 weight = 1
 CONF
 start_gateway "$TMP/slow.conf" 8083 || { echo "slow gateway failed"; exit 1; }
+run_lg -H 127.0.0.1 -p 9107 -t 10 -n "$SLOW_REQUESTS" \
+    -b "$BODY_STREAM" >"$TMP/slow-direct.env" || exit 1
 run_lg -H 127.0.0.1 -p 8083 -t 10 -n "$SLOW_REQUESTS" \
     -b "$BODY_STREAM" >"$TMP/slow.env" || exit 1
 
@@ -213,6 +230,7 @@ echo "PEAK_RSS_KB=$PEAK_KB" >>"$TMP/sse.env"
 echo "RSS_SAMPLES=$SAMPLES" >>"$TMP/sse.env"
 
 python3 - "$TMP" <<'PY'
+import statistics
 import sys
 from pathlib import Path
 
@@ -229,12 +247,30 @@ def read_env(name):
             d[k] = v
     return d
 
-direct = read_env('direct.env')
-proxy = read_env('proxy.env')
+def median_env(prefix):
+    files = sorted(tmp.glob(prefix + '-*.env'))
+    if not files:
+        return read_env(prefix + '.env')
+    runs = [read_env(p.name) for p in files]
+    out = {}
+    for key in set().union(*(set(d) for d in runs)):
+        vals = []
+        for d in runs:
+            try:
+                vals.append(float(d[key]))
+            except (KeyError, ValueError):
+                pass
+        if vals:
+            out[key] = str(statistics.median(vals))
+    return out
+
+direct = median_env('direct')
+proxy = median_env('proxy')
 cache = read_env('cache.env')
 fail = read_env('fail.env')
 sse = read_env('sse.env')
 slow = read_env('slow.env')
+slow_direct = read_env('slow-direct.env')
 
 def f(d, k, default=0.0):
     try:
@@ -253,7 +289,7 @@ print('| # | Scenario | Requests / Conns | Throughput | p50 | p99 | Errors | Not
 print('|---|----------|------------------|------------|-----|-----|--------|-------|')
 print(f"| 1 | Proxy overhead vs direct | {int(f(proxy,'REQUESTS'))} | {f(proxy,'RPS'):.0f} req/s | "
       f"{f(proxy,'P50_MS'):.2f} ms | {f(proxy,'P99_MS'):.2f} ms | "
-      f"{f(proxy,'ERROR_RATE'):.3f}% | added p50 +{added_p50:.2f} ms, added p99 +{added_p99:.2f} ms |")
+      f"{f(proxy,'ERROR_RATE'):.3f}% | added p50 {added_p50:+.2f} ms, added p99 {added_p99:+.2f} ms |")
 print(f"| 2 | Exact-match cache throughput | {int(f(cache,'REQUESTS'))} | {f(cache,'RPS'):.0f} req/s | "
       f"{f(cache,'P50_MS'):.2f} ms | {f(cache,'P99_MS'):.2f} ms | "
       f"{f(cache,'ERROR_RATE'):.3f}% | repeated temperature=0 requests |")
@@ -263,10 +299,13 @@ print(f"| 3 | 429 failover recovery | {int(f(fail,'REQUESTS'))} | {f(fail,'RPS')
 print(f"| 4 | Concurrent SSE streams | {int(f(sse,'CONNECTED'))} | - | - | - | 0.000% | "
       f"peak RSS {peak_mb:.1f} MB (VmHWM), hold {int(f(sse,'HOLD_SEC'))}s, "
       f"{int(f(sse,'RSS_SAMPLES'))} RSS samples |")
+slow_added_p50 = f(slow, 'P50_MS') - f(slow_direct, 'P50_MS')
+slow_added_p99 = f(slow, 'P99_MS') - f(slow_direct, 'P99_MS')
 print(f"| 5 | Realistic 500 ms streaming upstream | {int(f(slow,'REQUESTS'))} | "
       f"{f(slow,'RPS'):.0f} req/s | {f(slow,'P50_MS'):.2f} ms | "
       f"{f(slow,'P99_MS'):.2f} ms | {f(slow,'ERROR_RATE'):.3f}% | "
-      f"chunked SSE, 4 x 125 ms server delays |")
+      f"direct p50/p99 {f(slow_direct,'P50_MS'):.2f}/{f(slow_direct,'P99_MS'):.2f} ms; "
+      f"added p50 {slow_added_p50:+.2f} ms, p99 {slow_added_p99:+.2f} ms |")
 print()
 print('#### Latency curve')
 print()

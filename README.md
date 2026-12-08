@@ -99,9 +99,14 @@ harness, timings include sanitizer startup/shutdown):
 
 | Harness | Wall time | Executions | Crashes |
 |---|---:|---:|---:|
-| `fuzz_http_parser` | 16 s | 310,152 | 0 |
-| `fuzz_json_usage` | 16 s | 2,698,324 | 0 |
-| `fuzz_sse_tail` | 16 s | 890,631 | 0 |
+| `fuzz_http_parser` | 16 s | 207,168 | 0 |
+| `fuzz_json_usage` | 17 s | 2,866,210 | 0 |
+| `fuzz_sse_tail` | 16 s | 931,071 | 0 |
+
+The default `make` binary is about **86 KB** because it links the system libc
+dynamically. Tagged releases also publish static musl binaries for x86_64 and
+arm64; those are several megabytes because OpenSSL is linked in (measured
+sizes are in [`docs/benchmarks.md`](docs/benchmarks.md)).
 
 ## Configuration
 
@@ -183,7 +188,13 @@ make release && vhs docs/demo.tape
   translation between provider formats.
 - **Not a DLP or compliance system** — guardrails are best-effort pattern matching and
   redaction. They can miss escaped, split, encoded, or homoglyph secrets, and
-  secrets split across upstream SSE chunks.
+  secrets split across upstream SSE chunks. Only a bounded response tail is
+  retained for usage extraction, so a split secret can cross that boundary.
+- **Budget estimates when usage is missing** — if a provider omits `usage` in a
+  streamed response, or disconnects mid-stream, Velox-AI charges a deterministic
+  byte estimate (`response bytes / 4`). That keeps budgets bounded but is
+  approximate; provider-side billing remains authoritative. See
+  [`docs/pricing.md`](docs/pricing.md).
 - **No multi-process sharding** — one process owns one event loop and one
   in-memory cache/budget table. Hot reload is supported; scale horizontally by
   running multiple processes behind a fronting load balancer.
@@ -240,7 +251,6 @@ AGPL-3.0-only OR LicenseRef-VeloxAI-Commercial
 - [`docs/benchmarks.md`](docs/benchmarks.md) — benchmark environment and output
 - [`docs/pricing.md`](docs/pricing.md) — pricing and budget accounting
 - [`docs/demo.tape`](docs/demo.tape) — reproducible VHS recording
-- [`docs/show_hn.md`](docs/show_hn.md) — launch draft
 - [`examples/openrouter.conf`](examples/openrouter.conf) — hosted provider example
 - [`examples/ollama.conf`](examples/ollama.conf) — zero-provider-key local example
 - [`SECURITY.md`](SECURITY.md) — threat model and limits

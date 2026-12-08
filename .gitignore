@@ -32,3 +32,6 @@ tests/test_tsan
 fuzz/fuzz_http_parser
 fuzz/fuzz_json_usage
 fuzz/fuzz_sse_tail
+
+# Benchmark binaries
+bench/mock_upstream
