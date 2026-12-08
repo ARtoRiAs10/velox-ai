@@ -2,7 +2,7 @@
 
 **Sub-millisecond, zero-allocation OpenAI-compatible LLM gateway in pure C11.**
 
-[![CI](https://github.com/YOUR_ORG/velox-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/YOUR_ORG/velox-ai/actions/workflows/ci.yml)
+[![CI](https://github.com/ARtoRiAs10/velox-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/ARtoRiAs10/velox-ai/actions/workflows/ci.yml)
 [![License: AGPLv3](https://img.shields.io/badge/license-AGPLv3-blue.svg)](LICENSE)
 [![Commercial License](https://img.shields.io/badge/license-Commercial-green.svg)](COMMERCIAL_LICENSE.md)
 [![C11](https://img.shields.io/badge/language-C11-blue.svg)](#architecture)
@@ -119,7 +119,7 @@ Full captured output and environment details: [`docs/benchmarks.md`](docs/benchm
 ### Static binary
 
 ```sh
-curl -L https://github.com/YOUR_ORG/velox-ai/releases/latest/download/velox-ai-linux-x86_64 -o velox-ai
+curl -L https://github.com/ARtoRiAs10/velox-ai/releases/latest/download/velox-ai-linux-x86_64 -o velox-ai
 chmod +x velox-ai
 ```
 

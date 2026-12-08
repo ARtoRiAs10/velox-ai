@@ -40,7 +40,7 @@ For commercial licensing, enterprise support, or partnership inquiries:
 
 - Email: `licensing@your-domain.com` (replace with your domain)
 - GitHub Discussions: open a thread at
-  `https://github.com/YOUR_ORG/velox-ai/discussions`
+  `https://github.com/ARtoRiAs10/velox-ai/discussions`
 - Security / enterprise: `security@your-domain.com`
 
 Please include your company, intended deployment model, expected request
