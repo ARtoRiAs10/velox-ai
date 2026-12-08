@@ -35,10 +35,11 @@ jobs:
             -e TARGET_ARCH \
             -v "$PWD:/work" -w /work alpine:3.20 sh -c '
               set -eu
-              apk add --no-cache build-base openssl-dev openssl-libs-static python3
+              apk add --no-cache gcc musl-dev make openssl-dev openssl-libs-static python3
               make clean
               make static CC=gcc USE_TLS=1 ARCH="$TARGET_ARCH" LDFLAGS="-static"
               BIN="velox-ai-linux-$TARGET_ARCH"
+              strip "$BIN" 2>/dev/null || true
               if ldd "$BIN" 2>&1 | grep -qiE "not a dynamic executable|not a valid dynamic program"; then
                 echo "static binary verified: $BIN"
               else

@@ -85,6 +85,59 @@ static void test_atomic_concurrency(void) {
     budget_cleanup(&b);
 }
 
+static void *capped_thread(void *arg) {
+    thread_arg_t *a = (thread_arg_t *)arg;
+    for (int i = 0; i < a->iterations; i++) {
+        if (budget_check(a->b, "sk-budget")) {
+            budget_add_usage(a->b, "sk-budget", "priced-model", 1, 0);
+        }
+    }
+    return NULL;
+}
+
+static void test_concurrent_cap_bound(void) {
+    gateway_cfg_t cfg;
+    make_cfg(&cfg);
+    cfg.keys[0].budget_micro_usd = 1000;
+    budget_t b;
+    CHECK(budget_init(&b, &cfg) == 0, "bounded concurrency budget init");
+
+    enum { THREADS = 8, ITERS = 2000 };
+    pthread_t th[THREADS];
+    thread_arg_t args[THREADS];
+    for (int i = 0; i < THREADS; i++) {
+        args[i].b = &b;
+        args[i].iterations = ITERS;
+        CHECK(pthread_create(&th[i], NULL, capped_thread, &args[i]) == 0,
+              "spawn capped thread");
+    }
+    for (int i = 0; i < THREADS; i++) pthread_join(th[i], NULL);
+
+    uint64_t spent = budget_key_spent(&b, "sk-budget");
+    CHECK(spent <= 1000, "concurrent spend never exceeds documented cap");
+    CHECK(spent == 1000, "concurrent requests fill the cap exactly");
+    budget_cleanup(&b);
+}
+
+static void test_estimated_usage(void) {
+    gateway_cfg_t cfg;
+    make_cfg(&cfg);
+    cfg.keys[0].budget_micro_usd = 0;
+    budget_t b;
+    CHECK(budget_init(&b, &cfg) == 0, "estimated budget init");
+
+    const char *body = "{\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}";
+    uint64_t cost = budget_add_estimate(&b, "sk-budget", "priced-model",
+                                        (uint64_t)strlen(body));
+    CHECK(cost > 0, "byte estimate charges non-zero cost");
+    CHECK(budget_key_spent(&b, "sk-budget") == cost, "estimate accumulates");
+    char metrics[2048];
+    size_t n = budget_render_metrics(&b, metrics, sizeof(metrics));
+    CHECK(n > 0 && strstr(metrics, "velox_budget_estimated_total 1") != NULL,
+          "estimate fallback is exported in metrics");
+    budget_cleanup(&b);
+}
+
 static void test_usage_extraction(void) {
     uint64_t p = 0;
     uint64_t c = 0;
@@ -117,6 +170,8 @@ static void test_usage_extraction(void) {
 int main(void) {
     test_usage_and_cutoff();
     test_atomic_concurrency();
+    test_concurrent_cap_bound();
+    test_estimated_usage();
     test_usage_extraction();
     printf("budget tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

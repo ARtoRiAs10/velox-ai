@@ -8,6 +8,7 @@ velox-ai-linux-*
 tests/*.log
 tests/*.body
 tests/*.headers
+tests/*.status
 tests/*.conf
 tests/mock*.log
 tests/gateway*.log
@@ -22,3 +23,12 @@ __pycache__/
 
 # Local LLM engineering notes (not committed)
 ENGINEERING_NOTES.md
+tests/test_budget
+tests/test_guardrail
+tests/test_hostile
+tests/test_tsan
+
+# Fuzz harness binaries
+fuzz/fuzz_http_parser
+fuzz/fuzz_json_usage
+fuzz/fuzz_sse_tail

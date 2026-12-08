@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -216,7 +217,7 @@ static int run_sse_hold(const char *host, int port, int conns, int hold_sec,
         connected++;
     }
 
-    uint64_t deadline = now_ns() + (uint64_t)hold_sec * 1000000000ULL;
+    uint64_t deadline = now_ns() + (uint64_t)hold_sec * UINT64_C(1000000000);
     char buf[4096];
     while (now_ns() < deadline) {
         int nfds = 0;

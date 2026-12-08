@@ -1,130 +1,34 @@
 # velox-ai
 
-**Sub-millisecond, zero-allocation OpenAI-compatible LLM gateway in pure C11.**
+**A sub-millisecond, small-footprint OpenAI-compatible LLM reverse proxy in pure C11.**
 
 [![CI](https://github.com/ARtoRiAs10/velox-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/ARtoRiAs10/velox-ai/actions/workflows/ci.yml)
 [![License: AGPLv3](https://img.shields.io/badge/license-AGPLv3-blue.svg)](LICENSE)
 [![Commercial License](https://img.shields.io/badge/license-Commercial-green.svg)](COMMERCIAL_LICENSE.md)
-[![C11](https://img.shields.io/badge/language-C11-blue.svg)](#architecture)
+[![C11](https://img.shields.io/badge/language-C11-blue.svg)](#build-and-test)
 [![Zero deps](https://img.shields.io/badge/runtime-libc%20%2B%20pthread-success.svg)](#build-and-test)
 
-Route OpenRouter, OpenAI, Anthropic, vLLM, or Ollama traffic through a single
-small C binary with `epoll`/`EPOLLET`, exact-match caching, 429/5xx failover,
-rate limits, atomic budget caps, an Aho-Corasick PII/secret guardrail, optional
-non-blocking TLS, Prometheus metrics, and an embedded live dashboard.
+Route OpenRouter, OpenAI-compatible gateways, vLLM, or Ollama traffic through a
+single C binary with `epoll`/`EPOLLET`, exact-match caching, 429/5xx failover,
+rate limits, atomic budget caps, best-effort secret-pattern guardrails,
+optional TLS, Prometheus metrics, and an embedded live dashboard.
 
 ![Velox-AI demo: boot, SSE failover, guardrail, budget cap](docs/demo.gif)
 
 > Offline terminal demo recorded from `demo/run_demo.sh` with VHS. No network,
-> real providers, or API keys required. Regenerate the GIF with
+> real providers, or API keys required. Regenerate with
 > `make release && vhs docs/demo.tape`.
 
-## Why Velox-AI
+## Scope
 
-- **Pure C11, no runtime surprises** — default build uses only libc + pthread.
-- **Zero-allocation forwarding path** — connection rings, request bodies, cache
-  buffers, usage tails, budget tables, and guardrail state are preallocated.
-- **Single small binary** — dynamic release measured at **86,520 bytes**;
-  static musl builds for x86_64 and arm64 are published on tags.
-- **Production provider support** — HTTPS with SNI, hostname verification,
-  system CA roots, and env-backed upstream authorization.
-- **Operational features built in** — failover, quotas, guardrails, metrics,
-  `/api/stats`, and `/dashboard` without a sidecar.
+Velox-AI is an **OpenAI-compatible passthrough with failover and operational
+controls — not a format translator**. It forwards request bodies to upstream
+endpoints that speak the same OpenAI-style chat-completions API. It does not
+translate Anthropic Messages, Gemini, or other native request formats into
+OpenAI JSON. Provider-specific HTTP details such as base paths, `Host`, and
+upstream `Authorization` headers are rewritten by configuration.
 
-## Benchmarks
-
-### Measured on this machine
-
-Run captured on **2026-12-08** with the repository's own `make bench` suite:
-
-- **CPU:** AMD EPYC 9V74 80-Core Processor, **2 vCPU** exposed to the VM
-- **OS:** Ubuntu 24.04.5 LTS (Noble Numbat)
-- **Kernel:** Linux 6.8.0-1070-azure, x86_64
-- **RAM:** 7.8 GiB
-- **Build:** release `-O2 -DNDEBUG`
-- **Load generator:** bundled C11 `bench/loadgen`, loopback mock upstreams
-
-```markdown
-| # | Scenario | Requests / Conns | Throughput | p50 | p99 | Errors | Notes |
-|---|----------|------------------|------------|-----|-----|--------|-------|
-| 1 | Proxy overhead vs direct | 10000 | 1733 req/s | 4.64 ms | 13.26 ms | 0.000% | added p50 +1.80 ms, added p99 +2.23 ms |
-| 2 | Exact-match cache throughput | 10000 | 7249 req/s | 1.82 ms | 7.03 ms | 0.000% | repeated temperature=0 requests |
-| 3 | 429 failover recovery | 500 | 450 req/s | 2.90 ms | 9.56 ms | 0.000% | mean failover latency 6.97 ms |
-| 4 | Concurrent SSE streams | 1000 | - | - | - | 0.000% | peak RSS 61.9 MB (VmHWM), hold 3s |
-```
-
-Baseline direct-to-upstream p50/p99: **2.84 / 11.03 ms**  
-Proxy p50/p99: **4.64 / 13.26 ms**
-
-Additional startup/memory measurements on the same machine:
-
-| Metric | Velox-AI measured |
-|---|---:|
-| Cold start to accepting TCP connections | **6 ms** (6,054 µs) |
-| Idle RSS after boot | **2.2 MB** (2,244 KB) |
-| 1,000 concurrent SSE peak RSS | **61.9 MB** (`VmHWM`) |
-| Dynamic release binary | **86,520 bytes** |
-| Runtime dependencies | libc + pthread; optional OpenSSL with `USE_TLS=1` |
-
-### Comparison context
-
-| Metric | Velox-AI (measured) | Typical Python/FastAPI LLM gateway |
-|---|---:|---|
-| Idle RSS | **2.2 MB** | Not measured here* |
-| 1k concurrent SSE peak RSS | **61.9 MB** | Not measured here* |
-| Added p99 proxy overhead | **+2.23 ms** | Not measured here* |
-| Exact-match cache throughput | **7,249 req/s** | Not measured here* |
-| Cold start | **6 ms** | Not measured here* |
-| Binary size / runtime deps | **86,520 B / libc + pthread** | Python runtime + ASGI server + LiteLLM dependency tree |
-
-\* We intentionally do not publish competitor numbers that we did not measure
-ourselves. The architectural difference is still concrete: a Python/FastAPI
-gateway carries an interpreter, ASGI server, dependency graph, and application
-framework overhead; Velox-AI runs the entire proxy, cache, guardrail, quota,
-metrics, and dashboard path inside one preallocated C event loop. Run the same
-request mix and load generator against your LiteLLM deployment for a fair
-apples-to-apples comparison.
-
-### Reproduce with one command
-
-```sh
-make release && make bench
-```
-
-Full captured output and environment details: [`docs/benchmarks.md`](docs/benchmarks.md).
-
-## Architecture
-
-- **`epoll` + `EPOLLET` worker loop** (`src/worker.c`) with edge-triggered
-  socket state, incremental HTTP parsing, and upstream failover.
-- **Zero-malloc connection slabs and fixed rings** — connection context,
-  request body, output rings, usage tail, and cache buffers are allocated at
-  startup, not during request forwarding or SSE streaming.
-- **Exact-match LRU cache** for deterministic `temperature: 0` completions.
-- **Upstream pool** with round-robin selection, circuit breaker cooldown, and
-  `429`/`5xx` fallback to the next healthy provider.
-- **Aho-Corasick guardrail** built once at startup for secret prefixes and
-  prompt-injection signatures, plus linear Luhn card and SSN detection.
-  Supports `block` (`400`) and in-place `redact` without changing byte length.
-- **Atomic micro-dollar budgets** — per-key `_Atomic uint64_t` spend counters,
-  per-model pricing, usage extraction from final JSON or SSE chunks, and
-  `402 Payment Required` cutoff.
-- **Non-blocking upstream HTTPS** with `USE_TLS=1`: OpenSSL TLS 1.2+,
-  `SSL_set_tlsext_host_name`, `SSL_set1_host`, system CA verification, and
-  `WANT_READ`/`WANT_WRITE` epoll interest toggling.
-- **Observability** — Prometheus `/metrics`, compact `/api/stats`, and an
-  embedded zero-CDN `/dashboard` with live SVG sparklines.
-
-## Quickstart
-
-### Static binary
-
-```sh
-curl -L https://github.com/ARtoRiAs10/velox-ai/releases/latest/download/velox-ai-linux-x86_64 -o velox-ai
-chmod +x velox-ai
-```
-
-### Build with upstream HTTPS
+## Quickstart (60 seconds)
 
 ```sh
 make USE_TLS=1
@@ -133,29 +37,71 @@ export VELOX_CLIENT_KEY="sk-local-agent-key"
 ./velox-ai examples/openrouter.conf
 ```
 
-Then point your coding agent at:
-
-```text
-Base URL: http://localhost:8080/v1
-API key:  $VELOX_CLIENT_KEY
-```
-
-Open the live dashboard:
-
-<http://localhost:8080/dashboard>
-
-`examples/openrouter.conf` uses OpenRouter over verified HTTPS as primary and a
-local vLLM/Ollama endpoint at `http://127.0.0.1:8000/v1` as fallback.
-
-### Zero-dependency build
+Point an OpenAI-compatible client at `http://127.0.0.1:8080/v1` with
+`Authorization: Bearer $VELOX_CLIENT_KEY`, or test it directly:
 
 ```sh
-make            # release, libc + pthread only
-make debug      # ASan + UBSan
-make test       # sanitizer unit tests + live integration suite
-make bench      # release build + reproducible benchmarks
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $VELOX_CLIENT_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"openai/gpt-4o","messages":[{"role":"user","content":"hello"}],"temperature":0}'
+```
+
+Open the live dashboard at <http://localhost:8080/dashboard>. Prometheus metrics
+are at `/metrics`; a compact JSON snapshot is at `/api/stats`.
+
+For a local zero-provider-key setup, start Ollama and use:
+
+```sh
+./velox-ai examples/ollama.conf
+```
+
+## Features
+
+- **Pure C11 runtime** — default build needs only libc + pthread; `USE_TLS=1`
+  adds OpenSSL only for upstream HTTPS and mTLS-capable CA verification.
+- **Preallocated hot path** — connection rings, request buffers, cache storage,
+  usage tails, and guardrail state are sized at startup. Forwarding performs
+  **no allocations in the hot path outside OpenSSL** TLS calls.
+- **Epoll edge-triggered event loop** with incremental HTTP/1.1 parsing,
+  chunked framing, SSE pass-through, and bounded buffers.
+- **Exact-match LRU cache** for deterministic `temperature: 0` completions.
+- **Failover** across healthy upstreams on `429`/`5xx`, with circuit-breaker
+  cooldown and pre-first-byte failover only.
+- **Rate limits and atomic budgets** — token buckets per client key, per-model
+  pricing, usage extraction, byte-estimate fallback, and `402` cutoff.
+- **Best-effort guardrails** — Aho-Corasick secret/prompt-injection signatures,
+  Luhn/SSN checks, and in-place length-preserving redaction. This is not a compliance or DLP control.
+- **Observability** — Prometheus `/metrics`, `/api/stats`, `/dashboard`, active
+  SSE/RSS counters, failover and budget-rejection counters.
+- **Hostile-input hardening** — bounded headers/bodies, `431`/`413`/`408`
+  rejection, `Content-Length` + `Transfer-Encoding` smuggling rejection, and
+  libFuzzer + ASan/UBSan/TSan coverage.
+
+## Build and test
+
+```sh
+make                    # release, libc + pthread only
+make USE_TLS=1          # add verified upstream HTTPS
+make debug              # ASan + UBSan
+make test-sanitize      # sanitizer unit + hostile-input + integration suite
+make test-tsan          # TSan concurrency tests
+make fuzz-smoke         # 15s per libFuzzer harness, logs in /tmp
+make bench              # reproducible benchmark suite
 make static CC=musl-gcc LDFLAGS="-static"
 ```
+
+The compiler policy is strict: `-Wall -Wextra -Wconversion -Wshadow -Werror
+-Wpedantic`.
+
+Latest `make fuzz-smoke` run on the reference machine (15-second budget per
+harness, timings include sanitizer startup/shutdown):
+
+| Harness | Wall time | Executions | Crashes |
+|---|---:|---:|---:|
+| `fuzz_http_parser` | 16 s | 310,152 | 0 |
+| `fuzz_json_usage` | 16 s | 2,698,324 | 0 |
+| `fuzz_sse_tail` | 16 s | 890,631 | 0 |
 
 ## Configuration
 
@@ -185,12 +131,14 @@ url = "http://127.0.0.1:8000/v1"
 weight = 1
 ```
 
-- `${ENV_VAR}` is expanded at config load time.
+- `${ENV_VAR}` expands at config load time.
 - `url = "https://host[/base/path]"` sets TLS, port 443, and the path prefix.
 - `authorization` overrides the client's `Authorization` header per upstream.
-- `Host:` is rewritten for the selected provider.
-- TLS verification is on by default; only use
+- TLS verification is on by default. Only use
   `tls_insecure_skip_verify = true` for local self-signed testing.
+- Prices are explicit micro-dollars per 1M tokens. See
+  [`docs/pricing.md`](docs/pricing.md) for updates, unknown-model fallback, and
+  the concurrency bound.
 
 Guardrail rules support `block` and `redact`:
 
@@ -204,24 +152,14 @@ action = "block"
 ## Observability
 
 - `GET /metrics` — Prometheus exposition with request, cache, failover, budget,
-  guardrail, active SSE, and per-provider latency metrics.
-- `GET /api/stats` — compact JSON snapshot including uptime, RPS, cache hit %,
-  active connections/SSE streams, fallback count, guardrail blocks, budget
-  rejections, per-provider p50/p99, and process RSS.
-- `GET /dashboard` — embedded dark-mode dashboard, polls every 1000 ms, renders
-  KPI cards and inline SVG sparklines.
-
-## Testing
-
-```sh
-make test                 # default build: zero external libraries
-make test USE_TLS=1      # TLS-enabled build + integration suite
-make test-tls USE_TLS=1  # local self-signed HTTPS upstream JSON + SSE test
-```
-
-The test suite covers parser edge cases, cache LRU behavior, rate limits,
-budgets, overlapping Aho-Corasick matches, Luhn/SSN detection, redaction, live
-`402`/`400` responses, metrics, dashboard/stats, and TLS JSON/SSE proxying.
+  estimated-usage, guardrail, active SSE, provider latency, and process metrics.
+- `GET /api/stats` — JSON snapshot with uptime, RPS, cache hit ratio, active
+  connections/SSE, fallback count, guardrail blocks, budget rejections,
+  per-provider percentiles, and RSS.
+- `GET /dashboard` — embedded dark-mode dashboard with KPI cards and SVG
+  sparklines; polls every 1000 ms.
+- Client API keys are never emitted raw by the metrics/dashboard surfaces; the
+  budget metric uses a stable fingerprint.
 
 ## Demo
 
@@ -239,34 +177,71 @@ Regenerate the README GIF from the repository root (requires VHS and ffmpeg):
 make release && vhs docs/demo.tape
 ```
 
+## Limitations and non-goals
+
+- **OpenAI-compatible pass-through only** — no request/response schema
+  translation between provider formats.
+- **Not a DLP or compliance system** — guardrails are best-effort pattern matching and
+  redaction. They can miss escaped, split, encoded, or homoglyph secrets, and
+  secrets split across upstream SSE chunks.
+- **No multi-process sharding** — one process owns one event loop and one
+  in-memory cache/budget table. Hot reload is supported; scale horizontally by
+  running multiple processes behind a fronting load balancer.
+- **No persistence** — cache and budget counters reset on restart.
+- **No built-in authentication server** — client keys come from
+  `gateway.conf`/environment; TLS termination for clients is expected from a
+  fronting proxy.
+- **No provider price auto-discovery** — pricing is explicit configuration.
+- **No upstream WebSocket or non-HTTP transports.**
+
+## Security and benchmarks
+
+- [Security model, limits, and guardrail caveats](SECURITY.md)
+- [Reproducible benchmarks and captured environment](docs/benchmarks.md)
+- [Pricing and budget accounting](docs/pricing.md)
+
+Quick benchmark shape on the repository's own loopback suite: proxy overhead
+is measured against a direct upstream, cache throughput is measured separately,
+and 1,000 concurrent SSE streams are sampled for peak RSS. All published
+numbers are captured from `make release && make bench`; competitor numbers that
+we did not measure ourselves are not published.
+
+## Docker
+
+```sh
+docker build -t velox-ai .
+docker run --rm -p 8080:8080 -v "$PWD/examples:/etc/velox-ai" velox-ai /etc/velox-ai/ollama.conf
+
+# HTTPS upstream support (larger image because static OpenSSL is linked):
+docker build --build-arg USE_TLS=1 -t velox-ai:tls .
+```
+
+The default image is a multi-stage Alpine build copied into `scratch` and stays
+under 2 MB. System CA certificates are always included; pass
+`--build-arg USE_TLS=1` to enable verified upstream HTTPS.
+
 ## License
 
-Velox-AI is **dual-licensed**:
+Velox-AI is dual-licensed under **AGPL-3.0-only** or a **commercial license**.
+AGPLv3 is suitable for open-source projects and services that can meet its
+source-disclosure obligations. A commercial license is available for
+proprietary SaaS, embedding in closed products, and deployments that cannot
+accept AGPLv3 obligations. See [`LICENSE`](LICENSE) and
+[`COMMERCIAL_LICENSE.md`](COMMERCIAL_LICENSE.md).
 
-- **GNU Affero General Public License v3.0 only (AGPL-3.0-only)** — for
-  open-source projects, internal evaluation, and services that comply with
-  AGPLv3 source-disclosure obligations. See [`LICENSE`](LICENSE).
-- **Commercial License** — for proprietary or closed-source SaaS, embedding in
-  commercial products, enterprise deployments, and SLAs without AGPLv3
-  source-disclosure obligations. See
-  [`COMMERCIAL_LICENSE.md`](COMMERCIAL_LICENSE.md).
-
-SPDX identifier for the dual-licensed source:
+SPDX identifier:
 
 ```text
 AGPL-3.0-only OR LicenseRef-VeloxAI-Commercial
 ```
 
-For commercial licensing: `licensing@your-domain.com` or open a GitHub
-Discussions thread.
-
 ## More documents
 
-- [`docs/benchmarks.md`](docs/benchmarks.md) — exact benchmark environment and
-  captured output
-- [`docs/demo.tape`](docs/demo.tape) — reproducible VHS recording of the
-  terminal demo
+- [`docs/benchmarks.md`](docs/benchmarks.md) — benchmark environment and output
+- [`docs/pricing.md`](docs/pricing.md) — pricing and budget accounting
+- [`docs/demo.tape`](docs/demo.tape) — reproducible VHS recording
 - [`docs/show_hn.md`](docs/show_hn.md) — launch draft
-- [`examples/openrouter.conf`](examples/openrouter.conf) — production provider
-  example
+- [`examples/openrouter.conf`](examples/openrouter.conf) — hosted provider example
+- [`examples/ollama.conf`](examples/ollama.conf) — zero-provider-key local example
+- [`SECURITY.md`](SECURITY.md) — threat model and limits
 - [`COMMERCIAL_LICENSE.md`](COMMERCIAL_LICENSE.md) — commercial terms overview

@@ -72,57 +72,57 @@ size_t metrics_render(char *buf, size_t buf_len) {
     uint64_t ac = atomic_load(&g_metrics.active_conns);
     uint64_t as = atomic_load(&g_metrics.active_sse);
 
-    n += snprintf(buf + n, buf_len > n ? buf_len - n : 0,
+    n += (size_t)snprintf(buf + n, buf_len > n ? buf_len - n : 0,
                   "# HELP velox_requests_total Total HTTP requests\n"
                   "# TYPE velox_requests_total counter\n"
                   "velox_requests_total %llu\n\n",
                   (unsigned long long)rt);
-    n += snprintf(buf + n, buf_len > n ? buf_len - n : 0,
+    n += (size_t)snprintf(buf + n, buf_len > n ? buf_len - n : 0,
                   "# HELP velox_requests_ok Successful requests\n"
                   "# TYPE velox_requests_ok counter\n"
                   "velox_requests_ok %llu\n\n",
                   (unsigned long long)rok);
-    n += snprintf(buf + n, buf_len > n ? buf_len - n : 0,
+    n += (size_t)snprintf(buf + n, buf_len > n ? buf_len - n : 0,
                   "# HELP velox_requests_errors Errored requests\n"
                   "# TYPE velox_requests_errors counter\n"
                   "velox_requests_errors %llu\n\n",
                   (unsigned long long)rerr);
-    n += snprintf(buf + n, buf_len > n ? buf_len - n : 0,
+    n += (size_t)snprintf(buf + n, buf_len > n ? buf_len - n : 0,
                   "# HELP velox_requests_429 Total 429 responses\n"
                   "# TYPE velox_requests_429 counter\n"
                   "velox_requests_429 %llu\n\n",
                   (unsigned long long)r429);
-    n += snprintf(buf + n, buf_len > n ? buf_len - n : 0,
+    n += (size_t)snprintf(buf + n, buf_len > n ? buf_len - n : 0,
                   "# HELP velox_cache_hits_total Cache hits\n"
                   "# TYPE velox_cache_hits_total counter\n"
                   "velox_cache_hits_total %llu\n\n",
                   (unsigned long long)ch);
-    n += snprintf(buf + n, buf_len > n ? buf_len - n : 0,
+    n += (size_t)snprintf(buf + n, buf_len > n ? buf_len - n : 0,
                   "# HELP velox_cache_lookups_total Cache lookups\n"
                   "# TYPE velox_cache_lookups_total counter\n"
                   "velox_cache_lookups_total %llu\n\n",
                   (unsigned long long)cl);
-    n += snprintf(buf + n, buf_len > n ? buf_len - n : 0,
+    n += (size_t)snprintf(buf + n, buf_len > n ? buf_len - n : 0,
                   "# HELP velox_cache_hit_ratio Cache hit ratio (basis points)\n"
                   "# TYPE velox_cache_hit_ratio gauge\n"
                   "velox_cache_hit_ratio %llu\n\n",
                   (unsigned long long)((cl > 0) ? (ch * 10000ULL / cl) : 0));
-    n += snprintf(buf + n, buf_len > n ? buf_len - n : 0,
+    n += (size_t)snprintf(buf + n, buf_len > n ? buf_len - n : 0,
                   "# HELP velox_fallback_count Fallover attempts\n"
                   "# TYPE velox_fallback_count counter\n"
                   "velox_fallback_count %llu\n\n",
                   (unsigned long long)fc);
-    n += snprintf(buf + n, buf_len > n ? buf_len - n : 0,
+    n += (size_t)snprintf(buf + n, buf_len > n ? buf_len - n : 0,
                   "# HELP velox_sse_bytes_total SSE bytes streamed\n"
                   "# TYPE velox_sse_bytes_total counter\n"
                   "velox_sse_bytes_total %llu\n\n",
                   (unsigned long long)sb);
-    n += snprintf(buf + n, buf_len > n ? buf_len - n : 0,
+    n += (size_t)snprintf(buf + n, buf_len > n ? buf_len - n : 0,
                   "# HELP velox_active_connections Active connections\n"
                   "# TYPE velox_active_connections gauge\n"
                   "velox_active_connections %llu\n\n",
                   (unsigned long long)ac);
-    n += snprintf(buf + n, buf_len > n ? buf_len - n : 0,
+    n += (size_t)snprintf(buf + n, buf_len > n ? buf_len - n : 0,
                   "# HELP velox_active_sse_streams Active SSE streams\n"
                   "# TYPE velox_active_sse_streams gauge\n"
                   "velox_active_sse_streams %llu\n\n",

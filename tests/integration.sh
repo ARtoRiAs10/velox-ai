@@ -22,8 +22,9 @@ no()   { echo "  [FAIL] $*"; fail=$((fail+1)); }
 
 cleanup() {
     for p in "${VPID:-}" "${VPID2:-}" "${VPID3:-}" "${VPID4:-}" \
-             "${VPID5:-}" "${MPID1:-}" "${MPID2:-}" "${MPID3:-}" \
-             "${MPID4:-}"; do
+             "${VPID5:-}" "${VPID6:-}" "${VPID7:-}" "${MPID1:-}" \
+             "${MPID2:-}" "${MPID3:-}" "${MPID4:-}" "${MPID5:-}" \
+             "${MPID6:-}"; do
         [ -n "$p" ] && kill "$p" 2>/dev/null
     done
 }
@@ -40,12 +41,16 @@ wait_for() {  # wait_for <port>
     return 1
 }
 
-echo "== build debug =="
-make -C "$ROOT" clean >/dev/null 2>&1
-make -C "$ROOT" debug >"$LOGDIR/build.log" 2>&1 || {
-    echo "BUILD FAILED:"; cat "$LOGDIR/build.log"; exit 1;
-}
-ok "debug build (ASan/UBSan) clean"
+if [ "${VELOX_TEST_SKIP_BUILD:-0}" != "1" ]; then
+    echo "== build debug =="
+    make -C "$ROOT" clean >/dev/null 2>&1
+    make -C "$ROOT" debug >"$LOGDIR/build.log" 2>&1 || {
+        echo "BUILD FAILED:"; cat "$LOGDIR/build.log"; exit 1;
+    }
+    ok "debug build (ASan/UBSan) clean"
+else
+    echo "== using prebuilt debug binary =="
+fi
 
 echo "== start mock upstreams =="
 MODE=normal python3 "$MOCK" "$PRIMARY_PORT" >"$LOGDIR/mock1.log" 2>&1 &
@@ -245,6 +250,82 @@ if [ "$HTTP" = "200" ] && grep -q '"rss_mb"' "$LOGDIR/t11s.body" \
 else
     no "api stats JSON (got $HTTP)"; cat "$LOGDIR/t11s.body"
 fi
+
+echo "== Test 12: SIGTERM drains in-flight SSE streams =="
+SSE_HOLD_SEC=2 MODE=sse_hold python3 "$MOCK" 9005 >"$LOGDIR/mock5.log" 2>&1 &
+MPID5=$!
+sleep 0.5
+cat > "$LOGDIR/conf_drain.conf" <<EOF
+listen_port = 8085
+cache_size = 64
+[[api_key]]
+key = "sk-drain-key"
+rate_per_min = 1000
+burst = 100
+[[upstream]]
+host = "127.0.0.1"
+port = 9005
+weight = 1
+EOF
+"$BIN" "$LOGDIR/conf_drain.conf" >"$LOGDIR/gatewaydrain.log" 2>&1 &
+VPID6=$!
+sleep 0.7
+DRAIN_BODY='{"model":"mock-model","messages":[{"role":"user","content":"drain"}],"temperature":0.7,"stream":true}'
+curl -sN --max-time 8 -o "$LOGDIR/t12.body" -w "%{http_code}" \
+    -H "Content-Type: application/json" -H "Authorization: Bearer sk-drain-key" \
+    -d "$DRAIN_BODY" "http://127.0.0.1:8085/v1/chat/completions" \
+    >"$LOGDIR/t12.status" &
+CURL_PID=$!
+sleep 0.4
+kill -TERM "$VPID6" 2>/dev/null
+wait "$CURL_PID" 2>/dev/null || true
+DRAIN_HTTP=$(cat "$LOGDIR/t12.status" 2>/dev/null)
+if [ "$DRAIN_HTTP" = "200" ] && grep -q "tok0" "$LOGDIR/t12.body" \
+   && grep -q "\[DONE\]" "$LOGDIR/t12.body"; then
+    ok "SIGTERM drained in-flight SSE stream"
+else
+    no "SIGTERM SSE drain (HTTP=$DRAIN_HTTP)"
+fi
+kill "$VPID6" "$MPID5" 2>/dev/null
+
+echo "== Test 13: mid-stream upstream abort uses byte estimate =="
+MODE=sse_abort python3 "$MOCK" 9006 >"$LOGDIR/mock6.log" 2>&1 &
+MPID6=$!
+sleep 0.5
+cat > "$LOGDIR/conf_abort.conf" <<EOF
+listen_port = 8086
+cache_size = 64
+[[api_key]]
+key = "sk-abort-key"
+rate_per_min = 1000
+burst = 100
+budget_micro_usd = 1000000
+[[model]]
+name = "mock-model"
+input_cost_per_1m = 1000000
+output_cost_per_1m = 1000000
+[[upstream]]
+host = "127.0.0.1"
+port = 9006
+weight = 1
+EOF
+"$BIN" "$LOGDIR/conf_abort.conf" >"$LOGDIR/gatewayabort.log" 2>&1 &
+VPID7=$!
+sleep 0.7
+ABORT_BODY='{"model":"mock-model","messages":[{"role":"user","content":"abort"}],"temperature":0.7,"stream":true}'
+ABORT_HTTP=$(curl -sN --max-time 8 -o "$LOGDIR/t13.body" -w "%{http_code}" \
+    -H "Content-Type: application/json" -H "Authorization: Bearer sk-abort-key" \
+    -d "$ABORT_BODY" "http://127.0.0.1:8086/v1/chat/completions")
+sleep 0.2
+ABORT_EST=$(curl -s --max-time 8 "http://127.0.0.1:8086/metrics" \
+    | grep '^velox_budget_estimated_total ' | awk '{print $2}')
+if [ "$ABORT_HTTP" = "200" ] && grep -q "tok0" "$LOGDIR/t13.body" \
+   && [ "${ABORT_EST:-0}" -gt 0 ]; then
+    ok "mid-stream abort counted estimated usage"
+else
+    no "mid-stream abort estimate (HTTP=$ABORT_HTTP est=$ABORT_EST)"
+fi
+kill "$VPID7" "$MPID6" 2>/dev/null
 
 echo
 echo "================ RESULTS ================"

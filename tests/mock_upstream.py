@@ -50,7 +50,8 @@ class MockHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self._read_body()  # consume request body
         mode = self._mode()
-        if mode not in ("429", "503", "sse_hold") and b'"stream":true' in body:
+        if mode not in ("429", "503", "sse", "sse_slow", "sse_abort",
+                        "sse_hold") and b'"stream":true' in body:
             mode = "sse"
 
         if mode == "429":
@@ -72,6 +73,53 @@ class MockHandler(BaseHTTPRequestHandler):
             payload = b"".join(chunks)
             self._send(200, payload, ctype="text/event-stream",
                        extra={"Cache-Control": "no-cache"})
+            return
+
+        if mode == "sse_slow":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            chunks = [
+                b"data: {\"token\":\"Hello\"}\n\n",
+                b"data: {\"token\":\" from\"}\n\n",
+                b"data: {\"token\":\" slow\"}\n\n",
+                b"data: {\"token\":\" upstream\"}\n\n",
+                b'data: {"usage":{"prompt_tokens":10,'
+                b'"completion_tokens":20}}\n\ndata: [DONE]\n\n',
+            ]
+            try:
+                for payload in chunks:
+                    self.wfile.write(b"%x\r\n" % len(payload))
+                    self.wfile.write(payload + b"\r\n")
+                    self.wfile.flush()
+                    time.sleep(0.125)
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            return
+
+        if mode == "sse_abort":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            chunks = [
+                b"data: {\"token\":\"tok0\"}\n\n",
+                b"data: {\"token\":\"tok1\"}\n\n",
+            ]
+            try:
+                for payload in chunks:
+                    self.wfile.write(b"%x\r\n" % len(payload))
+                    self.wfile.write(payload + b"\r\n")
+                    self.wfile.flush()
+                    time.sleep(0.05)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            self.close_connection = True
             return
 
         if mode == "sse_hold":

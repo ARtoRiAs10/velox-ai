@@ -23,6 +23,10 @@
 #define HTTP_TOO_MANY      429
 #define HTTP_SERVICE_UNAV  503
 #define HTTP_BAD_GATEWAY   502
+#define HTTP_BAD_REQUEST   400
+#define HTTP_REQUEST_TIMEOUT 408
+#define HTTP_PAYLOAD_TOO_LARGE 413
+#define HTTP_HEADERS_TOO_LARGE 431
 
 typedef int32_t velox_fd_t;
 

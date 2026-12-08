@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Velox-AI Contributors. See LICENSE and COMMERCIAL_LICENSE.md.
 #include "http_parser.h"
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +51,7 @@ static void line_clear(http_parser_t *p) {
 
 static int line_append(http_parser_t *p, char c) {
     if (p->line_len + 1 >= sizeof(p->line)) {
+        p->error_status = HTTP_HEADERS_TOO_LARGE;
         return -1; /* line too long */
     }
     p->line[p->line_len++] = c;
@@ -167,6 +170,7 @@ void http_parser_init(http_parser_t *p, http_type_t type, void *ctx,
     p->on_body = on_body;
     p->on_complete = on_complete;
     p->state = PS_STARTLINE;
+    p->error_status = 0;
     p->http_major = 1;
     p->http_minor = 1;
     p->header_count = 0;
@@ -219,19 +223,39 @@ ssize_t http_parser_execute(http_parser_t *p, const char *buf, size_t len) {
                         p->state = PS_ERROR;
                         break;
                     }
-                    /* decide body framing */
+                    /* Decide body framing. Reject ambiguous framing rather
+                     * than guessing: CL+TE is the classic smuggling shape. */
                     int cl_idx = header_index_of(p, "Content-Length", 14);
                     int te_idx = header_index_of(p, "Transfer-Encoding", 17);
                     p->chunked = 0;
                     p->content_length = 0;
+                    if (cl_idx >= 0 && te_idx >= 0) {
+                        p->error_status = HTTP_BAD_REQUEST;
+                        p->state = PS_ERROR;
+                        break;
+                    }
                     if (te_idx >= 0) {
                         const char *te = p->header_values[te_idx];
                         if (str_icontains(te, "chunked")) {
                             p->chunked = 1;
+                        } else {
+                            p->error_status = HTTP_BAD_REQUEST;
+                            p->state = PS_ERROR;
+                            break;
                         }
                     }
-                    if (!p->chunked && cl_idx >= 0) {
-                        p->content_length = (size_t)atol(p->header_values[cl_idx]);
+                    if (cl_idx >= 0) {
+                        const char *cls = p->header_values[cl_idx];
+                        char *endp = NULL;
+                        errno = 0;
+                        unsigned long long parsed = strtoull(cls, &endp, 10);
+                        if (errno != 0 || endp == cls || *endp != '\0' ||
+                            parsed > (unsigned long long)SIZE_MAX) {
+                            p->error_status = HTTP_BAD_REQUEST;
+                            p->state = PS_ERROR;
+                            break;
+                        }
+                        p->content_length = (size_t)parsed;
                     }
                     if (p->content_length == 0 && !p->chunked) {
                         /* no body */
@@ -300,10 +324,15 @@ ssize_t http_parser_execute(http_parser_t *p, const char *buf, size_t len) {
                 for (size_t i = 0; i < p->line_len; i++) {
                     int d;
                     if (!is_hex_digit(p->line[i], &d)) { ok = 0; break; }
+                    if (sz > (SIZE_MAX - (size_t)d) / 16U) { ok = 0; break; }
                     sz = sz * 16 + (size_t)d;
                     ok = 1;
                 }
-                if (!ok) { p->state = PS_ERROR; break; }
+                if (!ok) {
+                    p->error_status = HTTP_BAD_REQUEST;
+                    p->state = PS_ERROR;
+                    break;
+                }
                 p->chunk_left = sz;
                 line_clear(p);
                 if (sz == 0) {
@@ -365,6 +394,9 @@ ssize_t http_parser_execute(http_parser_t *p, const char *buf, size_t len) {
             break;
         }
     }
+    if (p->state == PS_ERROR && p->error_status == 0) {
+        p->error_status = HTTP_BAD_REQUEST;
+    }
     return (ssize_t)consumed;
 }
 
@@ -396,15 +428,15 @@ size_t http_build_response(char *out, size_t out_len, int status_code,
     default: reason = "Unknown"; break;
     }
     size_t n = 0;
-    n += snprintf(out + n, out_len > n ? out_len - n : 0,
+    n += (size_t)snprintf(out + n, out_len > n ? out_len - n : 0,
                   "HTTP/1.1 %d %s\r\n", status_code, reason);
-    n += snprintf(out + n, out_len > n ? out_len - n : 0,
+    n += (size_t)snprintf(out + n, out_len > n ? out_len - n : 0,
                   "Connection: %s\r\n", close ? "close" : "keep-alive");
     if (content_type) {
-        n += snprintf(out + n, out_len > n ? out_len - n : 0,
+        n += (size_t)snprintf(out + n, out_len > n ? out_len - n : 0,
                       "Content-Type: %s\r\n", content_type);
     }
-    n += snprintf(out + n, out_len > n ? out_len - n : 0,
+    n += (size_t)snprintf(out + n, out_len > n ? out_len - n : 0,
                   "Content-Length: %zu\r\n\r\n", content_len);
     return n;
 }
@@ -413,16 +445,16 @@ size_t http_build_429(char *out, size_t out_len, uint64_t retry_after_sec) {
     const char *body = "{\"error\":\"rate limit exceeded\"}";
     size_t blen = strlen(body);
     size_t n = 0;
-    n += snprintf(out + n, out_len > n ? out_len - n : 0,
+    n += (size_t)snprintf(out + n, out_len > n ? out_len - n : 0,
                   "HTTP/1.1 429 Too Many Requests\r\n");
-    n += snprintf(out + n, out_len > n ? out_len - n : 0,
+    n += (size_t)snprintf(out + n, out_len > n ? out_len - n : 0,
                   "Connection: close\r\n");
-    n += snprintf(out + n, out_len > n ? out_len - n : 0,
+    n += (size_t)snprintf(out + n, out_len > n ? out_len - n : 0,
                   "Content-Type: application/json\r\n");
-    n += snprintf(out + n, out_len > n ? out_len - n : 0,
+    n += (size_t)snprintf(out + n, out_len > n ? out_len - n : 0,
                   "Retry-After: %llu\r\n",
                   (unsigned long long)retry_after_sec);
-    n += snprintf(out + n, out_len > n ? out_len - n : 0,
+    n += (size_t)snprintf(out + n, out_len > n ? out_len - n : 0,
                   "Content-Length: %zu\r\n\r\n%s", blen, body);
     return n;
 }

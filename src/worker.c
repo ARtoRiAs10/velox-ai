@@ -28,12 +28,14 @@
 #include <unistd.h>
 
 #define MAX_EVENTS      128
-#define BACKLOG         512
+#define BACKLOG         4096
 #define CTX_RING        RING_SIZE       /* per-connection byte ring */
 #define REQ_BODY_MAX    2048
 #define RESP_BUF_MAX    16384
 #define UP_HEAD_MAX     4096
 #define CONNECT_TIMEOUT_NS (5ULL * 1000000000ULL)
+#define CLIENT_READ_TIMEOUT_NS (10ULL * 1000000000ULL)
+#define DRAIN_TIMEOUT_NS (5ULL * 1000000000ULL)
 #define USAGE_TAIL_MAX     4096
 
 enum conn_state {
@@ -61,6 +63,7 @@ struct conn_ctx {
     uint64_t id;
     uint64_t gen;
     int      state;
+    uint64_t req_start;
 
     struct epoll_tag tag_c;
     struct epoll_tag tag_u;
@@ -76,9 +79,11 @@ struct conn_ctx {
     int      req_body_overflow;
     char     api_key[KEY_LEN];
     char     budget_key[KEY_LEN];
+    int      budget_reserved;
     char     req_model[MODEL_NAME_LEN];
     char     usage_tail[USAGE_TAIL_MAX];
     size_t   usage_len;
+    uint64_t resp_bytes;
 
     int      is_get;
     int      is_metrics;
@@ -114,6 +119,7 @@ static volatile sig_atomic_t g_reload_pending = 0;
 static void (*g_reload_cb)(void) = NULL;
 static cache_t *g_worker_cache = NULL;
 static _Atomic uint64_t g_conn_gen = 0;
+static uint64_t g_read_timeout_ns = CLIENT_READ_TIMEOUT_NS;
 
 static void handle_reload(int sig) {
     (void)sig;
@@ -294,6 +300,9 @@ static int send_simple(struct conn_ctx *c, int code, const char *ctype,
     case 200: reason = "OK"; break;
     case 400: reason = "Bad Request"; break;
     case 402: reason = "Payment Required"; break;
+    case 408: reason = "Request Timeout"; break;
+    case 413: reason = "Payload Too Large"; break;
+    case 431: reason = "Request Header Fields Too Large"; break;
     case 404: reason = "Not Found"; break;
     case 405: reason = "Method Not Allowed"; break;
     case 429: reason = "Too Many Requests"; break;
@@ -362,6 +371,23 @@ static int serve_guardrail_block(struct conn_ctx *c, const char *rule) {
     return 0;
 }
 
+static int serve_http_error(struct conn_ctx *c, int code) {
+    char body[160];
+    const char *type = "bad_request";
+    if (code == 408) type = "request_timeout";
+    else if (code == 413) type = "payload_too_large";
+    else if (code == 431) type = "headers_too_large";
+    int n = snprintf(body, sizeof(body),
+                     "{\"error\": {\"type\": \"%s\"}}", type);
+    if (n < 0 || (size_t)n >= sizeof(body)) return -1;
+    if (send_simple(c, code, "application/json", body, (size_t)n, NULL) != 0) {
+        return -1;
+    }
+    metrics_inc_req_err();
+    c->state = ST_DONE_SEND;
+    return 0;
+}
+
 static void usage_capture(struct conn_ctx *c, const char *data, size_t len) {
     if (len == 0) return;
     if (len >= sizeof(c->usage_tail)) {
@@ -377,6 +403,26 @@ static void usage_capture(struct conn_ctx *c, const char *data, size_t len) {
     }
     memcpy(c->usage_tail + c->usage_len, data, len);
     c->usage_len += len;
+}
+
+static void budget_finalize_response(struct conn_ctx *c) {
+    if (c->budget_key[0] == '\0') return;
+    uint64_t prompt = 0;
+    uint64_t completion = 0;
+    if (c->usage_len > 0 &&
+        budget_extract_usage(c->usage_tail, c->usage_len,
+                             &prompt, &completion)) {
+        budget_add_usage(&g_budget, c->budget_key, c->req_model,
+                         prompt, completion);
+    } else if (c->resp_bytes > 0) {
+        budget_add_estimate(&g_budget, c->budget_key, c->req_model,
+                            c->resp_bytes);
+    } else {
+        budget_release(&g_budget, c->budget_key);
+    }
+    c->budget_reserved = 0;
+    c->usage_len = 0;
+    c->resp_bytes = 0;
 }
 
 static int serve_dashboard(struct conn_ctx *c) {
@@ -427,7 +473,8 @@ static int pick_next_upstream(upstream_pool_t *pool, uint32_t tried,
     size_t start = pool->current % n;
     for (size_t i = 0; i < n; i++) {
         size_t idx = (start + i) % n;
-        if (idx < 32 && (tried & (1u << idx)) != 0) continue;
+        if (idx >= n) continue;
+        if ((tried & (1u << idx)) != 0) continue;
         upstream_t *u = &pool->items[idx];
         if (u->state == UP_UNHEALTHY) {
             if (now_ns >= u->fail_until) {
@@ -573,6 +620,8 @@ static void reset_upstream_response(struct conn_ctx *c) {
     c->upstream_eof = 0;
     c->cache_len = 0;
     c->cache_overflow = 0;
+    c->usage_len = 0;
+    c->resp_bytes = 0;
     ring_consume(&c->uout, ring_avail(&c->uout));
 }
 
@@ -750,6 +799,7 @@ static void handle_upstream_bytes(struct conn_ctx *c, const char *data,
             }
             cache_append(c, c->up_head + head_len, buffered);
             usage_capture(c, c->up_head + head_len, buffered);
+            c->resp_bytes += (uint64_t)buffered;
             metrics_add_sse_bytes((uint64_t)buffered);
         }
         /* Bytes from this read that did not fit into up_head. */
@@ -761,6 +811,7 @@ static void handle_upstream_bytes(struct conn_ctx *c, const char *data,
             }
             cache_append(c, data + take, body_len);
             usage_capture(c, data + take, body_len);
+            c->resp_bytes += (uint64_t)body_len;
             metrics_add_sse_bytes((uint64_t)body_len);
         }
         return;
@@ -772,20 +823,13 @@ static void handle_upstream_bytes(struct conn_ctx *c, const char *data,
     }
     cache_append(c, data, len);
     usage_capture(c, data, len);
+    c->resp_bytes += (uint64_t)len;
     metrics_add_sse_bytes((uint64_t)len);
 }
 
 static void finish_response(struct conn_ctx *c, cache_t *cache,
                             upstream_pool_t *pool, int epoll_fd) {
-    if (c->usage_len > 0) {
-        uint64_t prompt = 0;
-        uint64_t completion = 0;
-        if (budget_extract_usage(c->usage_tail, c->usage_len,
-                                 &prompt, &completion)) {
-            budget_add_usage(&g_budget, c->budget_key, c->req_model,
-                             prompt, completion);
-        }
-    }
+    budget_finalize_response(c);
     if (c->cacheable && c->cache_buf != NULL && !c->cache_overflow &&
         c->up_status == HTTP_OK && !c->resp_chunked && c->head_sent &&
         c->cache_len > 0) {
@@ -821,6 +865,7 @@ static void process_upstream(struct conn_ctx *c, upstream_pool_t *pool,
                 upstream_failed(c, pool, epoll_fd, 1);
                 begin_connect(c, pool, epoll_fd);
             } else {
+                budget_finalize_response(c);
                 c->state = ST_DONE;
             }
             return;
@@ -879,6 +924,14 @@ static void start_request(struct conn_ctx *c, ratelimit_t *rl, cache_t *cache,
 
     c->is_get = http_parser_is_get(c->reqp);
     c->is_metrics = c->is_get && http_parser_is_metrics(c->reqp);
+
+    if (!c->is_get &&
+        (c->req_body_overflow || c->reqp->content_length > REQ_BODY_MAX)) {
+        if (serve_http_error(c, HTTP_PAYLOAD_TOO_LARGE) != 0) {
+            c->state = ST_DONE;
+        }
+        return;
+    }
 
     if (c->is_metrics) {
         char buf[16384];
@@ -976,6 +1029,7 @@ static void start_request(struct conn_ctx *c, ratelimit_t *rl, cache_t *cache,
         if (serve_402(c) != 0) c->state = ST_DONE;
         return;
     }
+    c->budget_reserved = 1;
 
     if (c->req_body_len > 0 && !c->req_body_overflow) {
         guardrail_result_t gr;
@@ -1087,7 +1141,12 @@ static void handle_client_event(struct conn_ctx *c, uint32_t evs,
             int rr = read_client_all(c);
             if (rr < 0) { c->state = ST_DONE; return; }
             int pr = parse_client_request(c);
-            if (pr < 0) { c->state = ST_DONE; return; }
+            if (pr < 0) {
+                if (serve_http_error(c, c->reqp->error_status) != 0) {
+                    c->state = ST_DONE;
+                }
+                return;
+            }
             if (pr == 1) {
                 start_request(c, rl, cache, pool, epoll_fd);
             } else if (rr == 1) {
@@ -1152,6 +1211,10 @@ static void handle_upstream_event(struct conn_ctx *c, uint32_t evs,
 }
 
 static void conn_free(struct conn_ctx *c) {
+    if (c->budget_reserved) {
+        budget_release(&g_budget, c->budget_key);
+        c->budget_reserved = 0;
+    }
     if (c->is_sse) {
         metrics_dec_sse_active();
         c->is_sse = 0;
@@ -1180,6 +1243,7 @@ static int conn_init(struct conn_ctx *c, int cfd, uint64_t id) {
     c->up.fd = -1;
     c->id = id;
     c->state = ST_READ_REQ;
+    c->req_start = velox_now_ns();
     c->gen = atomic_fetch_add(&g_conn_gen, 1) + 1;
     c->tag_c.c = c;
     c->tag_c.gen = c->gen;
@@ -1228,10 +1292,37 @@ static void sweep_connect_timeouts(int epoll_fd, struct conn_ctx *conns,
     }
 }
 
+static void sweep_client_timeouts(int epoll_fd, struct conn_ctx *conns,
+                                 int *live, uint64_t now) {
+    for (int k = 0; k < MAX_CONNS; k++) {
+        if (!live[k]) continue;
+        struct conn_ctx *c = &conns[k];
+        if (c->state != ST_READ_REQ) continue;
+        if (now - c->req_start <= g_read_timeout_ns) continue;
+        if (serve_http_error(c, HTTP_REQUEST_TIMEOUT) != 0) {
+            c->state = ST_DONE;
+        }
+        if (c->state == ST_DONE) {
+            if (c->cfd >= 0) epoll_ctl(epoll_fd, EPOLL_CTL_DEL, c->cfd, NULL);
+            if (c->ufd >= 0) epoll_ctl(epoll_fd, EPOLL_CTL_DEL, c->ufd, NULL);
+            metrics_dec_active();
+            live[k] = 0;
+            conn_free(c);
+        } else {
+            sync_interests(epoll_fd, c);
+        }
+    }
+}
+
 int worker_run(uint16_t listen_port, ratelimit_t *rl, cache_t *cache,
                upstream_pool_t *pool, conn_slab_t *slab) {
     (void)slab;
     g_worker_cache = cache;
+    const char *timeout_ms = getenv("VELOX_CLIENT_TIMEOUT_MS");
+    if (timeout_ms != NULL) {
+        unsigned long v = strtoul(timeout_ms, NULL, 10);
+        if (v > 0) g_read_timeout_ns = (uint64_t)v * 1000000ULL;
+    }
 
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) return -1;
@@ -1280,8 +1371,23 @@ int worker_run(uint16_t listen_port, ratelimit_t *rl, cache_t *cache,
     }
 
     uint64_t next_id = 0;
+    int draining = 0;
+    uint64_t drain_deadline = 0;
 
-    while (g_running) {
+    while (1) {
+        if (!g_running && !draining) {
+            draining = 1;
+            drain_deadline = velox_now_ns() + DRAIN_TIMEOUT_NS;
+            epoll_ctl(epoll_fd, EPOLL_CTL_DEL, listen_fd, NULL);
+        }
+        if (draining) {
+            int any_live = 0;
+            for (int k = 0; k < MAX_CONNS; k++) {
+                if (live[k]) { any_live = 1; break; }
+            }
+            if (!any_live || velox_now_ns() >= drain_deadline) break;
+        }
+
         struct epoll_event events[MAX_EVENTS];
         int nfds = epoll_wait(epoll_fd, events, MAX_EVENTS, 200);
         if (nfds < 0) {
@@ -1299,6 +1405,7 @@ int worker_run(uint16_t listen_port, ratelimit_t *rl, cache_t *cache,
             if (g_reload_cb != NULL) g_reload_cb();
         }
         uint64_t now = velox_now_ns();
+        sweep_client_timeouts(epoll_fd, conns, live, now);
         sweep_connect_timeouts(epoll_fd, conns, live, pool, now);
         for (int i = 0; i < nfds; i++) {
             struct epoll_tag *tag = (struct epoll_tag *)events[i].data.ptr;
@@ -1311,6 +1418,7 @@ int worker_run(uint16_t listen_port, ratelimit_t *rl, cache_t *cache,
                         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                         break;
                     }
+                    if (draining) { close(cfd); continue; }
                     if (set_nonblock(cfd) != 0) { close(cfd); continue; }
                     uint64_t id = MAX_CONNS;
                     for (uint64_t k = 0; k < (uint64_t)MAX_CONNS; k++) {

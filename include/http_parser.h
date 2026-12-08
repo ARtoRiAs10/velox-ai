@@ -33,6 +33,7 @@ typedef enum {
 typedef struct {
     http_type_t type;
     http_state_t state;
+    int          error_status;   /* HTTP status to return on protocol error */
     void       *ctx;
     http_on_header on_header;
     http_on_body   on_body;

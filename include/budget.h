@@ -13,6 +13,7 @@ typedef struct {
     char             key[KEY_LEN];
     uint64_t         budget_micro_usd;
     _Atomic uint64_t spent_micro_usd;
+    _Atomic uint64_t in_flight;   /* admitted requests not yet finalized */
     _Atomic uint64_t rejected;
 } budget_entry_t;
 
@@ -22,6 +23,7 @@ typedef struct {
     model_cfg_t    models[MAX_MODELS];
     size_t         model_count;
     _Atomic uint64_t rejected_total;
+    _Atomic uint64_t estimated_total;
 } budget_t;
 
 extern budget_t g_budget;
@@ -32,9 +34,18 @@ void budget_cleanup(budget_t *b);
 /* Returns 1 when the request may proceed, 0 when the daily cap is reached. */
 int budget_check(budget_t *b, const char *key);
 
-/* Add spend for a completed request. Returns the micro-dollar cost charged. */
+/* Add spend for a completed request and release its admission reservation.
+ * Returns the micro-dollar cost charged. */
 uint64_t budget_add_usage(budget_t *b, const char *key, const char *model,
                           uint64_t prompt_tokens, uint64_t completion_tokens);
+
+/* Release an admission reservation without charging (cache hit, local error). */
+void budget_release(budget_t *b, const char *key);
+
+/* Charge a deterministic byte-based estimate when a provider omits usage.
+ * Returns the micro-dollar cost charged. */
+uint64_t budget_add_estimate(budget_t *b, const char *key, const char *model,
+                             uint64_t response_bytes);
 
 uint64_t budget_key_spent(const budget_t *b, const char *key);
 uint64_t budget_rejected_total(const budget_t *b);

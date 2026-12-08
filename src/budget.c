@@ -123,6 +123,7 @@ int budget_init(budget_t *b, const gateway_cfg_t *cfg) {
         e->key[KEY_LEN - 1] = '\0';
         e->budget_micro_usd = cfg->keys[i].budget_micro_usd;
         atomic_init(&e->spent_micro_usd, 0);
+        atomic_init(&e->in_flight, 0);
         atomic_init(&e->rejected, 0);
     }
     b->model_count = cfg->model_count;
@@ -130,6 +131,7 @@ int budget_init(budget_t *b, const gateway_cfg_t *cfg) {
         b->models[i] = cfg->models[i];
     }
     atomic_init(&b->rejected_total, 0);
+    atomic_init(&b->estimated_total, 0);
     return 0;
 }
 
@@ -166,14 +168,41 @@ int budget_check(budget_t *b, const char *key) {
     if (e->budget_micro_usd == 0) {
         return 1; /* unlimited */
     }
-    uint64_t spent = atomic_load_explicit(&e->spent_micro_usd,
-                                          memory_order_acquire);
-    if (spent >= e->budget_micro_usd) {
-        atomic_fetch_add_explicit(&e->rejected, 1, memory_order_relaxed);
-        atomic_fetch_add_explicit(&b->rejected_total, 1, memory_order_relaxed);
-        return 0;
+    /* Reserve one micro-dollar of admission capacity atomically. This keeps
+     * concurrent requests from all passing the cap check at the same instant.
+     * The reservation is released by budget_add_usage()/budget_release(). */
+    uint64_t in_flight = atomic_load_explicit(&e->in_flight,
+                                              memory_order_acquire);
+    for (;;) {
+        uint64_t spent = atomic_load_explicit(&e->spent_micro_usd,
+                                              memory_order_acquire);
+        if (spent >= e->budget_micro_usd ||
+            in_flight >= e->budget_micro_usd - spent) {
+            atomic_fetch_add_explicit(&e->rejected, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&b->rejected_total, 1,
+                                      memory_order_relaxed);
+            return 0;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &e->in_flight, &in_flight, in_flight + 1,
+                memory_order_acq_rel, memory_order_acquire)) {
+            return 1;
+        }
     }
-    return 1;
+}
+
+void budget_release(budget_t *b, const char *key) {
+    budget_entry_t *e = find_entry(b, key);
+    if (e == NULL) return;
+    uint64_t in_flight = atomic_load_explicit(&e->in_flight,
+                                              memory_order_acquire);
+    while (in_flight > 0) {
+        if (atomic_compare_exchange_weak_explicit(
+                &e->in_flight, &in_flight, in_flight - 1,
+                memory_order_acq_rel, memory_order_acquire)) {
+            break;
+        }
+    }
 }
 
 uint64_t budget_add_usage(budget_t *b, const char *key, const char *model,
@@ -195,7 +224,27 @@ uint64_t budget_add_usage(budget_t *b, const char *key, const char *model,
         atomic_fetch_add_explicit(&e->spent_micro_usd, cost,
                                   memory_order_relaxed);
     }
+    budget_release(b, key);
     return cost;
+}
+
+uint64_t budget_add_estimate(budget_t *b, const char *key, const char *model,
+                             uint64_t response_bytes) {
+    if (response_bytes == 0) return 0;
+    uint64_t tokens = response_bytes / 4ULL;
+    if (tokens == 0) tokens = 1;
+    uint64_t cost = budget_add_usage(b, key, model, 0, tokens);
+    atomic_fetch_add_explicit(&b->estimated_total, 1, memory_order_relaxed);
+    return cost;
+}
+
+static uint64_t key_fingerprint(const char *key) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char *p = (const unsigned char *)key; *p != 0; p++) {
+        h ^= (uint64_t)*p;
+        h *= 1099511628211ULL;
+    }
+    return h;
 }
 
 uint64_t budget_key_spent(const budget_t *b, const char *key) {
@@ -225,16 +274,23 @@ size_t budget_render_metrics(const budget_t *b, char *buf, size_t buf_len) {
         uint64_t spent = atomic_load_explicit(&b->entries[i].spent_micro_usd,
                                               memory_order_acquire);
         n += (size_t)snprintf(buf + n, buf_len > n ? buf_len - n : 0,
-                              "velox_budget_spent_micro_usd{key_id=\"%s\"} "
+                              "velox_budget_spent_micro_usd{key_id=\"%016llx\"} "
                               "%llu\n",
-                              b->entries[i].key,
+                              (unsigned long long)key_fingerprint(
+                                  b->entries[i].key),
                               (unsigned long long)spent);
     }
     n += (size_t)snprintf(buf + n, buf_len > n ? buf_len - n : 0,
                           "# HELP velox_budget_rejected_total Requests rejected "
                           "because the daily cap was reached\n"
                           "# TYPE velox_budget_rejected_total counter\n"
-                          "velox_budget_rejected_total %llu\n\n",
-                          (unsigned long long)budget_rejected_total(b));
+                          "velox_budget_rejected_total %llu\n"
+                          "# HELP velox_budget_estimated_total Responses charged "
+                          "with the byte-estimate fallback\n"
+                          "# TYPE velox_budget_estimated_total counter\n"
+                          "velox_budget_estimated_total %llu\n\n",
+                          (unsigned long long)budget_rejected_total(b),
+                          (unsigned long long)atomic_load_explicit(
+                              &b->estimated_total, memory_order_acquire));
     return n;
 }
