@@ -1,6 +1,6 @@
 # velox-ai
 
-**A sub-millisecond, small-footprint OpenAI-compatible LLM reverse proxy in pure C11.**
+**A small-footprint OpenAI-compatible LLM reverse proxy in pure C11.**
 
 [![CI](https://github.com/ARtoRiAs10/velox-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/ARtoRiAs10/velox-ai/actions/workflows/ci.yml)
 [![License: AGPLv3](https://img.shields.io/badge/license-AGPLv3-blue.svg)](LICENSE)
