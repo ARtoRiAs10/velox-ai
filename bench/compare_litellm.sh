@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Gaurav Kumar
+
 # Optional apples-to-apples load comparison against a local LiteLLM proxy.
 # Skips cleanly when LiteLLM or the repository load generator is absent.
 set -u

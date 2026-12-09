@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/ARtoRiAs10/velox-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/ARtoRiAs10/velox-ai/actions/workflows/ci.yml)
 [![License: AGPLv3](https://img.shields.io/badge/license-AGPLv3-blue.svg)](LICENSE)
-[![Commercial License](https://img.shields.io/badge/license-Commercial-green.svg)](COMMERCIAL_LICENSE.md)
+[![Commercial License](https://img.shields.io/badge/license-Commercial-green.svg)](COMMERCIAL-LICENSE.md)
 [![C11](https://img.shields.io/badge/language-C11-blue.svg)](#build-and-test)
 [![Zero deps](https://img.shields.io/badge/runtime-libc%20%2B%20pthread-success.svg)](#build-and-test)
 
@@ -238,13 +238,19 @@ AGPLv3 is suitable for open-source projects and services that can meet its
 source-disclosure obligations. A commercial license is available for
 proprietary SaaS, embedding in closed products, and deployments that cannot
 accept AGPLv3 obligations. See [`LICENSE`](LICENSE) and
-[`COMMERCIAL_LICENSE.md`](COMMERCIAL_LICENSE.md).
+[`COMMERCIAL-LICENSE.md`](COMMERCIAL-LICENSE.md).
 
 SPDX identifier:
 
 ```text
-AGPL-3.0-only OR LicenseRef-VeloxAI-Commercial
+AGPL-3.0-only
 ```
+
+Outside code contributions are not accepted until a CLA process exists; see
+[`CONTRIBUTING.md`](CONTRIBUTING.md). Issues, bug reports, and benchmark
+results are welcome. The Velox-AI name and logo are not licensed under the
+AGPL; see [`TRADEMARK.md`](TRADEMARK.md). Third-party notices are in
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## More documents
 
@@ -254,4 +260,7 @@ AGPL-3.0-only OR LicenseRef-VeloxAI-Commercial
 - [`examples/openrouter.conf`](examples/openrouter.conf) — hosted provider example
 - [`examples/ollama.conf`](examples/ollama.conf) — zero-provider-key local example
 - [`SECURITY.md`](SECURITY.md) — threat model and limits
-- [`COMMERCIAL_LICENSE.md`](COMMERCIAL_LICENSE.md) — commercial terms overview
+- [`COMMERCIAL-LICENSE.md`](COMMERCIAL-LICENSE.md) — commercial terms overview
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — contribution policy
+- [`TRADEMARK.md`](TRADEMARK.md) — name and logo policy
+- [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) — third-party components

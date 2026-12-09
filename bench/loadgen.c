@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Gaurav Kumar
+
 /* velox-ai benchmark load generator: pure C11, pthreads, zero external tools. */
 #include <arpa/inet.h>
 #include <errno.h>

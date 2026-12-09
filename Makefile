@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Gaurav Kumar
+
 # velox-ai — production-grade OpenAI-compatible LLM reverse proxy (pure C11)
 #
 #   make                    # zero-dependency release build

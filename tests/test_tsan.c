@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-VeloxAI-Commercial
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Gaurav Kumar
 /* TSan concurrency test for lock-free budget and token-bucket accounting. */
 #include <pthread.h>
 #include <stdatomic.h>

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Gaurav Kumar
+
 # velox-ai end-to-end integration test (offline, no real API keys).
 # Requires: bash, curl, python3.
 set -u
