@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-VeloxAI-Commercial
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Gaurav Kumar
 /* Hostile-input regression test: parser rejection plus live gateway status
  * checks for oversized headers/bodies, smuggling, and Slowloris timeouts. */
 #define _POSIX_C_SOURCE 200809L

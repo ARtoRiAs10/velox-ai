@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Gaurav Kumar
+
 #define _GNU_SOURCE
 /* Small C11 mock upstream for the benchmark suite. It replaces the Python
  * mock on the benchmark path so proxy overhead is not dominated by the GIL. */

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Gaurav Kumar
+
 # Reproducible velox-ai benchmark suite. Requires only bash + python3 + this
 # repository's own C11 load generator (bench/loadgen).
 set -u

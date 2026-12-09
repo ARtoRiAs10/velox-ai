@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Gaurav Kumar
+
 # Velox-AI 30-second offline terminal demo.
 # Safe for asciinema / vhs recording: no network or real API keys required.
 set -u

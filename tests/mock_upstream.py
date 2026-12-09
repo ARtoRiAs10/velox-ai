@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Gaurav Kumar
+
 """Lightweight mock upstream HTTP server for offline integration tests.
 
 Modes (selected via MODE env var, else X-Velox-Mode header):

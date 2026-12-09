@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Gaurav Kumar
+
 /* velox-ai unit tests: ring buffer, cache, rate limiter, config and the
  * incremental HTTP/1.1 + SSE/chunked parser. Built by `make unit`. */
 #include <stdio.h>

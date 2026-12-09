@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Gaurav Kumar
+
 # Lightweight local benchmark: cache-friendly deterministic requests through
 # the gateway against the offline mock upstream. Requires curl + python3.
 set -eu
